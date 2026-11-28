@@ -14,6 +14,12 @@
 //! The decoder passes on, check after check, how sure each check makes a bit given what is known of its
 //! other bits (the least sure of them decides, which is "min-sum", taken somewhat down), and ends as soon
 //! as every check holds.
+//!
+//! It also ends where it is not getting there. A word that comes out has few checks left that fail after
+//! three rounds, and has fewer of them with nearly every round; what is no code word of this code, a frame
+//! that is read as a matrix that it is not, or one that is misread beyond what can be put right, still
+//! has a third of its checks failing then and stays there. Going through all the rounds for those is
+//! what a reader spends its time on that looks at a page it can't read.
 
 /// How many checks most bits of the data are in, and the first [`MORE`]th of them.
 const FEW: usize = 3;
@@ -25,6 +31,17 @@ const SEED: u32 = 0x2545_f491;
 
 /// What the least sure of the other bits of a check says is taken by this much, as it says too much.
 const DAMP: f32 = 0.8;
+
+/// Rounds after which a word is looked at, and given up if more than one in [`FAR`] of its checks fail
+/// then. Of the frames of a model of a camera that came out, none had more than one check in 23 failing
+/// after three rounds and none that did not had fewer than one in 8; words in noise alone, which come out
+/// more slowly, had one in 8 at the most.
+const LOOK: usize = 3;
+const FAR: usize = 5;
+
+/// Rounds that a word is given to have fewer checks failing than it ever had, before it is given up. None
+/// that came out took more than three.
+const PATIENCE: usize = 6;
 
 /// The sequence of numbers that codes are made from.
 pub struct Draw(pub u32);
@@ -158,29 +175,36 @@ impl Code {
         word
     }
 
-    /// Whether every check holds for the bits that these values stand for: below zero for a 1.
-    fn holds(&self, values: &[f32]) -> bool {
-        (0..self.checks()).all(|check| {
-            !self
-                .members(check)
-                .iter()
-                .fold(false, |odd, bit| odd ^ (values[*bit as usize] < 0.0))
-        })
+    /// How many checks fail for the bits that these values stand for: below zero for a 1.
+    fn failing(&self, values: &[f32]) -> usize {
+        (0..self.checks())
+            .filter(|check| {
+                self.members(*check)
+                    .iter()
+                    .fold(false, |odd, bit| odd ^ (values[*bit as usize] < 0.0))
+            })
+            .count()
     }
 
     /// The code word that was sent, a byte for every bit, from how sure the reader is of each bit: above
     /// zero for a 0 and below it for a 1, the further from zero the surer, and zero for a bit of which
-    /// nothing is known. `None` if no code word is found in `rounds` rounds through the checks.
+    /// nothing is known. `None` if no code word is found in `rounds` rounds through the checks, or sooner
+    /// where the word is not getting any nearer to one.
     pub fn decode(&self, sure: &[f32], rounds: usize) -> Option<Vec<u8>> {
+        self.decode_counted(sure, rounds).0
+    }
+
+    /// As [`Code::decode`], with how many rounds were gone through.
+    fn decode_counted(&self, sure: &[f32], rounds: usize) -> (Option<Vec<u8>>, usize) {
         assert_eq!(sure.len(), self.bits, "a value for every bit of the code word");
         let mut values = sure.to_vec();
         // what each check last said of each of its bits
         let mut said = vec![0f32; self.members.len()];
         let mut others = vec![0f32; self.widest];
-        for _ in 0..rounds {
-            if self.holds(&values) {
-                break;
-            }
+        let mut failing = self.failing(&values);
+        // the fewest checks that failed so far, and for how many rounds there have not been fewer
+        let (mut fewest, mut waited, mut gone) = (failing, 0, 0);
+        while failing > 0 && gone < rounds {
             for check in 0..self.checks() {
                 let from = self.starts[check] as usize;
                 let members = &self.members[from..self.starts[check + 1] as usize];
@@ -208,9 +232,20 @@ impl Code {
                     values[*bit as usize] = value + says;
                 }
             }
+            gone += 1;
+            failing = self.failing(&values);
+            if failing < fewest {
+                (fewest, waited) = (failing, 0);
+            } else {
+                waited += 1;
+            }
+            // not a word that is on its way to coming out
+            if (gone == LOOK && failing * FAR > self.checks()) || waited == PATIENCE {
+                break;
+            }
         }
-        self.holds(&values)
-            .then(|| values.iter().map(|value| u8::from(*value < 0.0)).collect())
+        let word = (failing == 0).then(|| values.iter().map(|value| u8::from(*value < 0.0)).collect());
+        (word, gone)
     }
 }
 
@@ -268,11 +303,11 @@ mod tests {
         let data = bits(900, 5);
         let word = code.encode(&data);
         assert!(word.len() == 1200 && word[..900] == data[..]);
-        assert!(code.holds(&certain(&word)));
+        assert!(code.failing(&certain(&word)) == 0);
         // a bit that is wrong fails the checks it is in
         let mut wrong = word.clone();
         wrong[700] ^= 1;
-        assert!(!code.holds(&certain(&wrong)));
+        assert!(code.failing(&certain(&wrong)) > 0);
         // no data, no check bits
         assert!(code.encode(&[0; 900]) == vec![0; 1200]);
     }
@@ -327,5 +362,51 @@ mod tests {
         assert!(code.decode(&seen, 30).is_none());
         // a reader that knows nothing takes every bit for a 0, which is a code word
         assert!(code.decode(&vec![0.0; 6000], 30) == Some(vec![0; 6000]));
+    }
+
+    #[test]
+    fn word_that_is_not_getting_anywhere_is_given_up() {
+        let code = Code::new(6000, 4000);
+        let word = code.encode(&bits(4000, 9));
+        let turned = |step: usize, sure: f32| {
+            let mut seen = certain(&word);
+            for value in seen.iter_mut().step_by(step) {
+                *value *= -sure;
+            }
+            seen
+        };
+        // what a reader is sure of takes no round
+        assert_eq!(code.decode_counted(&certain(&word), 50).1, 0);
+        // Anything at all, as a frame is that is read as a matrix that it is not: half of the checks fail,
+        // and a third of them still do after three rounds.
+        let mut draw = Draw(77);
+        let anything = (0..6000)
+            .map(|_| if draw.number() & 1 == 1 { 1.0 } else { -1.0 })
+            .collect::<Vec<f32>>();
+        let (out, gone) = code.decode_counted(&anything, 50);
+        assert!(out.is_none() && gone == LOOK, "{gone} rounds");
+        // so is a word that is misread beyond what can be put right, one bit in ten
+        let (out, gone) = code.decode_counted(&turned(10, 1.0), 50);
+        assert!(out.is_none() && gone == LOOK, "{gone} rounds");
+        // That nearly half of the checks fail at first is no reason: with one bit in nine wrong, which
+        // the reader doubts, they do, and the word comes out.
+        let seen = turned(9, 0.3);
+        assert!(code.failing(&seen) * 5 > 2 * code.checks());
+        let (out, gone) = code.decode_counted(&seen, 50);
+        assert!(out.as_ref() == Some(&word) && gone > LOOK, "{gone} rounds");
+        // nor is it one that a word takes long: this one takes more rounds than any is waited for
+        let (out, gone) = code.decode_counted(&turned(25, 1.0), 50);
+        assert!(
+            out.as_ref() == Some(&word) && gone > 2 * PATIENCE,
+            "{gone} rounds"
+        );
+        // A word that gets past the look and no nearer after it is given up before the rounds are over.
+        let (out, gone) = code.decode_counted(&turned(20, 1.0), 50);
+        assert!(
+            out.is_none() && (LOOK + PATIENCE..50).contains(&gone),
+            "{gone} rounds"
+        );
+        // and no more rounds are gone through than are allowed
+        assert_eq!(code.decode_counted(&anything, 2).1, 2);
     }
 }

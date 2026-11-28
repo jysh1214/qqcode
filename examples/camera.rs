@@ -363,7 +363,8 @@ struct Tally {
     symbols: usize,
     colours: usize,
     tiles: usize,
-    /// How long the reading of the tiles took, of all the frames
+    /// How long the reading took, of all the frames: of their tiles where the corners are known, and
+    /// all of the search of a frame where they are not
     reading: Duration,
 }
 
@@ -436,8 +437,11 @@ fn main() -> Result<()> {
                                 }
                                 continue;
                             }
+                            let begun = Instant::now();
                             let found = scanner.scan(&seen)?;
+                            let searching = begun.elapsed();
                             let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+                            tally.reading += searching;
                             tally.located += usize::from(!found.is_empty());
                             if let Some(read) =
                                 found.iter().find(|found| found.frame.as_ref() == Some(&frame))
@@ -467,7 +471,10 @@ fn main() -> Result<()> {
                 tally.reading.as_millis() / cli.frames.max(1) as u128
             )
         } else {
-            String::new()
+            format!(
+                " | {:4} ms to search a frame",
+                tally.reading.as_millis() / cli.frames.max(1) as u128
+            )
         };
         println!(
             "scale {scale:2} | {:3}x{:<3} tiles | {:4.1} px a tile | {packet:5} bytes a frame | found {:3}, read {:3} \
