@@ -78,8 +78,24 @@ qqcode-show sample.bin.checksums.txt --html list.html                # the check
 
 The page shows a matrix of coloured tiles, frame after frame without end: 9.7 kB of the file in a frame and
 145 kB a second by default. Any frames that are enough make the file, so one that the camera misses costs
-nothing. The matrix is best shown filling the frames of the camera; where frames are not read, a smaller
-`--scale` or a camera nearer to the screen is the first thing to try.
+nothing.
+
+**What a file arrives fastest by: a matrix that fills the frames of the camera from edge to edge.** How
+well a tile is read goes by how many pixels of the camera it gets, and a matrix that fills the frame gives
+its tiles all the pixels there are. Three things make it so:
+
+- `--shape` as the frames of the camera are, `classic` for a camera with frames of 4:3: a wide matrix
+  leaves a quarter of such a frame unused. `qqcode` says what frames the camera gives when it starts.
+- The page on the whole screen, with `f`, and without its notes, with `h`. A matrix is shown at its own
+  size or at a whole multiple of it; one that the window has no room for is shown smaller than that, its
+  tiles no longer whole pixels, and is not read.
+- The camera where the matrix just fills its frame, the left and right edges of the one at those of the
+  other. `qqcode --preview` shows the frame, and how many pixels a tile gets in it.
+
+With that, `--scale` is raised for as long as the file arrives faster. The preview says how much of a
+frame had to be put right, and how fast the file arrives; a matrix of too many tiles is not read at all.
+A webcam with frames of 1280x960 read `--shape classic --scale 10`, which is 120x90 tiles and ten of its
+pixels to a tile, and none with more.
 
 **The rule of thumb for `--rate`: half of the frames a second that the camera takes.** That is 7 for a
 camera at 15, 15 for one at 30 and 30 for one at 60; `qqcode` says what the camera takes when it starts,
