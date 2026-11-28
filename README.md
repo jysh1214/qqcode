@@ -82,10 +82,8 @@ nothing.
 
 **What a file arrives fastest by: a matrix that fills the frames of the camera from edge to edge.** How
 well a tile is read goes by how many pixels of the camera it gets, and a matrix that fills the frame gives
-its tiles all the pixels there are. Three things make it so:
+its tiles all the pixels there are. Two things make it so:
 
-- `--shape` as the frames of the camera are, `classic` for a camera with frames of 4:3: a wide matrix
-  leaves a quarter of such a frame unused. `qqcode` says what frames the camera gives when it starts.
 - The page on the whole screen, with `f`, and without its notes, with `h`. A matrix is shown at its own
   size or at a whole multiple of it; one that the window has no room for is shown smaller than that, its
   tiles no longer whole pixels, and is not read.
@@ -94,8 +92,8 @@ its tiles all the pixels there are. Three things make it so:
 
 With that, `--scale` is raised for as long as the file arrives faster. The preview says how much of a
 frame had to be put right, and how fast the file arrives; a matrix of too many tiles is not read at all.
-A webcam with frames of 1280x960 read `--shape classic --scale 10`, which is 120x90 tiles and ten of its
-pixels to a tile, and none with more.
+A wide matrix fills a frame of 4:3 from left to right and leaves a quarter of it unused, which a matrix
+of `--shape classic` does not. What one webcam read most by is [below](#measured-with-a-webcam).
 
 **The rule of thumb for `--rate`: half of the frames a second that the camera takes.** That is 7 for a
 camera at 15, 15 for one at 30 and 30 for one at 60; `qqcode` says what the camera takes when it starts,
@@ -113,6 +111,14 @@ a file like any other, so it can go the same way first. A page holds the file th
 page of a longer file asks for the file when it is opened.
 
 `qqcode-show --help` lists every option.
+
+## Measured with a webcam
+
+What arrived of a file a second, by camera and by what was done to get it:
+
+| Camera | Heuristic | kB/s |
+| --- | --- | --- |
+| Logitech webcam (USB 046d:081b), 1280x960 | `--scale 10 --rate 15`, `--camera-rate 30` | over 100 |
 
 ## Tests
 
