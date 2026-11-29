@@ -144,6 +144,10 @@ fn options_are_checked() {
         (cli.shape, cli.scale, cli.rate, cli.spare, cli.ask),
         (Shape::Wide, 11, 15, 10, false)
     );
+    // the checksums of the file go next to the page unless it is to be written alone
+    assert!(!cli.no_check);
+    assert!(parse(&["--html", "show.html", "--no-check"]).unwrap().no_check);
+    assert!(parse(&["--html", "show.html", "--no-check=yes"]).is_err());
     // check bytes unless the page is written for the other code
     assert_eq!(cli.code, Code::ReedSolomon);
     let other = parse(&["--html", "show.html", "--code", "ldpc"]).unwrap();

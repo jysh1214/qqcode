@@ -21,7 +21,8 @@ struct Cli {
     /// File to show, of any kind
     file: PathBuf,
 
-    /// File to write the page to; the checksums of the file go next to it, as NAME.checksums.txt
+    /// File to write the page to; the checksums of the file go next to it, as NAME.checksums.txt, unless
+    /// --no-check says otherwise
     #[arg(long, value_name = "FILE")]
     html: PathBuf,
 
@@ -51,6 +52,11 @@ struct Cli {
     /// file of more than 64 MB always does
     #[arg(long)]
     ask: bool,
+
+    /// Write the page alone, without the checksums of the file next to it: for a file that is such a list
+    /// of checksums itself, on its way ahead of the file it is of
+    #[arg(long)]
+    no_check: bool,
 }
 
 fn within(range: RangeInclusive<usize>) -> RangedU64ValueParser<usize> {
@@ -73,7 +79,7 @@ fn main() -> Result<()> {
         spare: cli.spare,
         code: cli.code,
     };
-    web::write(&cli.file, &cli.html, format, cli.ask)
+    web::write(&cli.file, &cli.html, format, cli.ask, !cli.no_check)
 }
 
 #[cfg(test)]

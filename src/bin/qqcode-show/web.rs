@@ -222,10 +222,10 @@ pub fn list_of(page: &Path, name: &str) -> PathBuf {
     page.with_file_name(format!("{name}.checksums.txt"))
 }
 
-/// Writes the page for `file` to `to`, and next to it the checksums of the file for `qqcode --check`
-/// ([`list_of`]), and says what is in them. The page holds the file unless that is longer than [`HELD`]
-/// or the page is to `ask` for it.
-pub fn write(file: &Path, to: &Path, format: Format, ask: bool) -> Result<()> {
+/// Writes the page for `file` to `to` and says what is in it, and `with_list` the checksums of the file
+/// next to it as well, for `qqcode --check` ([`list_of`]). The page holds the file unless that is longer
+/// than [`HELD`] or the page is to `ask` for it.
+pub fn write(file: &Path, to: &Path, format: Format, ask: bool, with_list: bool) -> Result<()> {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let (checks, md5) = identify(file, &name)?;
     let origin = checks.origin;
@@ -237,17 +237,19 @@ pub fn write(file: &Path, to: &Path, format: Format, ask: bool) -> Result<()> {
     fs::write(to, page(&name, origin, held.as_deref(), format))
         .with_context(|| format!("can't write {}", to.display()))?;
     println!("{}", summary(to, &name, origin, held.is_some(), format));
-    let (list, text) = (list_of(to, &name), checks.to_string());
-    fs::write(&list, &text).with_context(|| format!("can't write {}", list.display()))?;
-    // what qqcode --check says of the list it is given has to be this, or the list is not the same
-    println!(
-        "wrote {}: the checksums of the file, {} of {} bytes at most, for qqcode --check; the SHA-256 of \
-         this list is {}",
-        list.display(),
-        crate::count(checks.sections(), "section"),
-        checks.section,
-        digest::sha256(text.as_bytes())
-    );
+    if with_list {
+        let (list, text) = (list_of(to, &name), checks.to_string());
+        fs::write(&list, &text).with_context(|| format!("can't write {}", list.display()))?;
+        // what qqcode --check says of the list it is given has to be this, or the list is not the same
+        println!(
+            "wrote {}: the checksums of the file, {} of {} bytes at most, for qqcode --check; the SHA-256 \
+             of this list is {}",
+            list.display(),
+            crate::count(checks.sections(), "section"),
+            checks.section,
+            digest::sha256(text.as_bytes())
+        );
+    }
     println!("SHA-256 {}", checks.sha256);
     println!("MD5 {md5}");
     // last, and on a line of its own: what a browser is told to open, and what a terminal makes a link of
@@ -466,7 +468,7 @@ mod tests {
         assert_eq!(identified.sha256, qqcode::digest::sha256(&bytes(1000)));
         assert_eq!(md5, qqcode::digest::md5(&bytes(1000)));
 
-        write(&file, &to, square, false).unwrap();
+        write(&file, &to, square, false, true).unwrap();
         let written = fs::read_to_string(&to).unwrap();
         assert_eq!(written, page("notes.bin", origin, Some(&bytes(1000)), square));
         // next to the page are the checksums of the file, under its name
@@ -483,11 +485,16 @@ mod tests {
             "{address}"
         );
         // a page that is to ask for its file is written without it
-        write(&file, &to, square, true).unwrap();
+        write(&file, &to, square, true, true).unwrap();
         assert_eq!(
             fs::read_to_string(&to).unwrap(),
             page("notes.bin", origin, None, square)
         );
+        // and a page that is to be written alone is the same page, with no checksums next to it
+        fs::remove_file(&list).unwrap();
+        write(&file, &to, square, false, false).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), written);
+        assert!(!list.exists(), "checksums were written all the same");
         fs::remove_dir_all(&dir).unwrap();
     }
 

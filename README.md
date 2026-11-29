@@ -74,7 +74,7 @@ qqcode-show assets/sample.bin --html show.html --scale 16 --rate 12  # more tile
 qqcode-show assets/sample.bin --html show.html --rate 7              # for a camera at 15 frames a second
 qqcode-show assets/sample.bin --html show.html --shape classic       # for a camera with frames of 4:3
 qqcode-show assets/sample.bin --html show.html --code ldpc           # for tiles that the camera hardly reads
-qqcode-show sample.bin.checksums.txt --html list.html                # the checksums, to go ahead of the file
+qqcode-show sample.bin.checksums.txt --html list.html --no-check     # the checksums, to go ahead of the file
 ```
 
 The page shows a matrix of coloured tiles, frame after frame without end: 10 kB of the file in a frame and
@@ -116,8 +116,9 @@ to the start screen, `f` takes the whole screen, `h` hides the notes.
 
 Next to the page `qqcode-show` writes the checksums of the file, `sample.bin.checksums.txt` for
 `assets/sample.bin`, for `qqcode --check`. That list has to be where the camera is before the file, and it is
-a file like any other, so it can go the same way first. A page holds the file that it shows up to 64 MB; the
-page of a longer file asks for the file when it is opened.
+a file like any other, so it can go the same way first: `--no-check` writes its page alone, without the
+checksums of the list next to it. A page holds the file that it shows up to 64 MB; the page of a longer file
+asks for the file when it is opened.
 
 `qqcode-show --help` lists every option.
 
