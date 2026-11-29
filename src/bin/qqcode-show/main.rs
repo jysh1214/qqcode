@@ -10,7 +10,7 @@ use anyhow::Result;
 use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 
-use qqcode::tiles::{Grid, SCALES, Shape};
+use qqcode::tiles::{Code, Grid, SCALES, Shape};
 
 /// Writes a web page that shows a file, as something to point a camera at: a matrix of coloured tiles,
 /// frame after frame without end, of which `qqcode` needs any that are enough to put the file together.
@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long, default_value_t = 10, value_parser = within(0..=400), value_name = "PERCENT")]
     spare: usize,
 
+    /// What a frame is put right by where the camera misreads its tiles. `qqcode` reads either
+    #[arg(long, value_enum, default_value_t = Code::ReedSolomon)]
+    code: Code,
+
     /// Write a page that asks for the file when it is opened instead of holding it, as the page of a
     /// file of more than 64 MB always does
     #[arg(long)]
@@ -67,6 +71,7 @@ fn main() -> Result<()> {
         grid: Grid::new(cli.shape, cli.scale),
         rate: cli.rate as u32,
         spare: cli.spare,
+        code: cli.code,
     };
     web::write(&cli.file, &cli.html, format, cli.ask)
 }

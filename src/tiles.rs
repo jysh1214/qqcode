@@ -7,14 +7,35 @@
 //! tile shows its colour. In the four corners of the matrix sit the finder patterns of a QR code, by which
 //! the picture is found in a frame and laid flat.
 //!
-//! The bytes of a frame are the data of one code word ([`crate::ldpc`]) whose bits are spread over the
-//! tiles in no order, four to the symbol of a tile and two to its colour, so that what a camera gets wrong
-//! in one place of the picture is shared out among all the checks. The page computes all of this in
-//! JavaScript, so nothing here can change without it.
+//! What a camera misreads of the tiles is put right in one of two ways ([`Code`]), which a page is written
+//! for and which a reader finds out by trying. With Reed-Solomon check bytes ([`crate::rs`]) the bytes of a
+//! frame are spread over two planes, the symbols and the colours, each with check bytes of its own, more
+//! for the symbols, which a camera that is not sharp or that packs its frames gets wrong before it gets a
+//! colour wrong. With a low-density parity-check code ([`crate::ldpc`]) they are the data of one code word
+//! whose bits are spread over the tiles in no order, four to the symbol of a tile and two to its colour.
+//! Either way what a camera gets wrong in one place of the picture is shared out. The page computes all of
+//! this in JavaScript, so nothing here can change without it.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::ldpc::{Code, Draw};
+use crate::ldpc::{self, Draw};
+use crate::rs;
+
+/// What the bytes of a frame are put right by where its tiles are misread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Code {
+    /// Reed-Solomon check bytes: somewhat more of a file in a frame, and little to compute
+    #[value(name = "rs")]
+    ReedSolomon,
+    /// A low-density parity-check code: reads frames of which more tiles are misread, as those of a matrix
+    /// with as many tiles as the camera can tell apart
+    Ldpc,
+}
+
+impl Code {
+    /// Both, the one first that a page has unless it is written for the other.
+    pub const ALL: [Code; 2] = [Code::ReedSolomon, Code::Ldpc];
+}
 
 /// Pixels along a side of a tile, and of a sub-cell of it.
 pub const TILE: usize = 8;
@@ -28,10 +49,15 @@ pub const ANCHOR: usize = 6;
 /// Pixels to a module of a finder pattern, which is seven of them wide.
 pub const MODULE: usize = 6;
 
+/// Check bytes to a code word of at most 255 bytes, in the plane of the symbols and in that of the colours.
+pub const SYMBOL_PARITY: usize = 64;
+pub const COLOUR_PARITY: usize = 40;
+
 /// Bits to a tile: four that say which symbol it is and two that say which colour.
 pub const BITS: usize = 6;
 
-/// How many of the bits of a frame are data: so many in so many. The others are check bits.
+/// How many of the bits of a frame are data with the low-density parity-check code: so many in so many.
+/// The others are check bits.
 pub const DATA: (usize, usize) = (3, 4);
 
 /// Rounds through the checks that the reader gives a frame.
@@ -127,16 +153,98 @@ impl Grid {
         [(near, near), (right, near), (right, low), (near, low)]
     }
 
-    /// How many bytes a frame holds once the check bits are taken off.
-    pub fn capacity(&self) -> usize {
-        self.tiles() * BITS * DATA.0 / DATA.1 / 8
+    fn planes(&self) -> (Plane, Plane) {
+        let symbols = Plane {
+            bytes: self.tiles() / 2,
+            parity: SYMBOL_PARITY,
+        };
+        let colours = Plane {
+            bytes: self.tiles() / 4,
+            parity: COLOUR_PARITY,
+        };
+        (symbols, colours)
+    }
+
+    /// How many bytes a frame holds once what puts it right is taken off.
+    pub fn capacity(&self, code: Code) -> usize {
+        match code {
+            Code::ReedSolomon => {
+                let (symbols, colours) = self.planes();
+                symbols.data() + colours.data()
+            }
+            Code::Ldpc => self.tiles() * BITS * DATA.0 / DATA.1 / 8,
+        }
+    }
+}
+
+/// The bytes that the tiles spell in their symbols or in their colours, in code words that are interleaved:
+/// the first byte of every word, then the second of every word, and so on. Damage in one place of the
+/// picture is then shared out among all the words.
+struct Plane {
+    bytes: usize,
+    parity: usize,
+}
+
+impl Plane {
+    /// The lengths of the code words: as few words as hold the bytes, as equal as they come.
+    fn words(&self) -> Vec<usize> {
+        let count = self.bytes.div_ceil(255);
+        (0..count)
+            .map(|word| self.bytes / count + usize::from(word < self.bytes % count))
+            .collect()
+    }
+
+    fn data(&self) -> usize {
+        self.bytes - self.words().len() * self.parity
+    }
+
+    fn encode(&self, data: &[u8]) -> Vec<u8> {
+        assert_eq!(data.len(), self.data());
+        let mut rest = data;
+        let mut words = Vec::new();
+        for length in self.words() {
+            let (word, tail) = rest.split_at(length - self.parity);
+            let mut word = word.to_vec();
+            word.extend(rs::encode(&word, self.parity));
+            words.push(word);
+            rest = tail;
+        }
+        let mut plane = Vec::with_capacity(self.bytes);
+        for place in 0..words.first().map_or(0, Vec::len) {
+            plane.extend(words.iter().filter_map(|word| word.get(place)));
+        }
+        plane
+    }
+
+    /// The data in a plane as it was read; `None` if a word has more wrong bytes than its check bytes
+    /// make up for.
+    fn decode(&self, plane: &[u8]) -> Option<Vec<u8>> {
+        let lengths = self.words();
+        let mut words = lengths
+            .iter()
+            .map(|length| Vec::with_capacity(*length))
+            .collect::<Vec<_>>();
+        let mut bytes = plane.iter();
+        for place in 0..lengths.first().copied().unwrap_or(0) {
+            for (word, length) in words.iter_mut().zip(&lengths) {
+                if place < *length {
+                    word.push(*bytes.next()?);
+                }
+            }
+        }
+        let mut data = Vec::with_capacity(self.data());
+        for word in &mut words {
+            rs::correct(word, self.parity)?;
+            data.extend(&word[..word.len() - self.parity]);
+        }
+        Some(data)
     }
 }
 
 /// What the bits of a frame are made with: the code, and the place among the bits of the tiles that each
 /// bit of a code word has.
 struct Layout {
-    code: Code,
+    code: ldpc::Code,
     places: Vec<u32>,
 }
 
@@ -152,15 +260,15 @@ fn layout(grid: Grid) -> Arc<Layout> {
     }
     let bits = grid.tiles() * BITS;
     let layout = Arc::new(Layout {
-        code: Code::new(bits, 8 * grid.capacity()),
+        code: ldpc::Code::new(bits, 8 * grid.capacity(Code::Ldpc)),
         places: Draw(PLACES).order(bits),
     });
     made.push((grid.tiles(), layout.clone()));
     layout
 }
 
-/// The numbers that the tiles are mixed with, so that the tiles of a frame look alike in no two places
-/// whatever its bytes are: this many of a sequence that goes on from `state`.
+/// The numbers that the planes or the tiles are mixed with, so that the tiles of a frame look alike in no
+/// two places whatever its bytes are: this many of a sequence that goes on from `state`.
 fn mix(bytes: &mut [u8], state: &mut u32) {
     for byte in bytes {
         *state ^= *state << 13;
@@ -172,10 +280,42 @@ fn mix(bytes: &mut [u8], state: &mut u32) {
 
 const MIX: u32 = 0x9e37_79b9;
 
-/// The tiles of the frame that holds `payload`, which is as long as the grid's capacity: a value from 0 to
-/// 63 for every cell, its symbol times four plus its colour.
-pub fn pack(grid: Grid, payload: &[u8]) -> Vec<u8> {
-    assert_eq!(payload.len(), grid.capacity(), "a payload that fills the frame");
+/// The tiles of the frame that holds `payload`, which is as long as the grid's capacity with this code: a
+/// value from 0 to 63 for every cell, its symbol times four plus its colour.
+pub fn pack(grid: Grid, code: Code, payload: &[u8]) -> Vec<u8> {
+    assert_eq!(
+        payload.len(),
+        grid.capacity(code),
+        "a payload that fills the frame"
+    );
+    match code {
+        Code::ReedSolomon => pack_planes(grid, payload),
+        Code::Ldpc => pack_word(grid, payload),
+    }
+}
+
+fn pack_planes(grid: Grid, payload: &[u8]) -> Vec<u8> {
+    let (symbols, colours) = grid.planes();
+    let (first, second) = payload.split_at(symbols.data());
+    let (mut symbols, mut colours) = (symbols.encode(first), colours.encode(second));
+    let mut state = MIX;
+    mix(&mut symbols, &mut state);
+    mix(&mut colours, &mut state);
+    (0..grid.tiles())
+        .map(|tile| {
+            // what is left over of the cells when the bytes are full stays 0
+            let symbol = symbols
+                .get(tile / 2)
+                .map_or(0, |byte| (byte >> (4 - 4 * (tile % 2))) & 15);
+            let colour = colours
+                .get(tile / 4)
+                .map_or(0, |byte| (byte >> (6 - 2 * (tile % 4))) & 3);
+            symbol << 2 | colour
+        })
+        .collect()
+}
+
+fn pack_word(grid: Grid, payload: &[u8]) -> Vec<u8> {
     let layout = layout(grid);
     let data = payload
         .iter()
@@ -231,11 +371,51 @@ pub struct Unpacked {
     pub tiles: usize,
 }
 
-/// The payload of the frame with these tiles, or `None` if too many of them are misread.
-pub fn unpack(grid: Grid, sure: &[Sure]) -> Option<Unpacked> {
+/// The payload of the frame with these tiles if it is one of this code, or `None`: too many of its tiles
+/// are misread, or it is no frame of this matrix and code.
+pub fn unpack(grid: Grid, code: Code, sure: &[Sure]) -> Option<Unpacked> {
     if sure.len() != grid.tiles() {
         return None;
     }
+    match code {
+        Code::ReedSolomon => unpack_planes(grid, sure),
+        Code::Ldpc => unpack_word(grid, sure),
+    }
+}
+
+/// With check bytes, which go by what a tile is taken for and not by how sure the reader is of it.
+fn unpack_planes(grid: Grid, sure: &[Sure]) -> Option<Unpacked> {
+    let tiles = likeliest(sure);
+    let (symbols, colours) = grid.planes();
+    let mut symbol_bytes = vec![0u8; symbols.bytes];
+    let mut colour_bytes = vec![0u8; colours.bytes];
+    for (tile, value) in tiles.iter().enumerate() {
+        if let Some(byte) = symbol_bytes.get_mut(tile / 2) {
+            *byte |= (value >> 2 & 15) << (4 - 4 * (tile % 2));
+        }
+        if let Some(byte) = colour_bytes.get_mut(tile / 4) {
+            *byte |= (value & 3) << (6 - 2 * (tile % 4));
+        }
+    }
+    let mut state = MIX;
+    mix(&mut symbol_bytes, &mut state);
+    mix(&mut colour_bytes, &mut state);
+    let mut payload = symbols.decode(&symbol_bytes)?;
+    payload.extend(colours.decode(&colour_bytes)?);
+    // the tiles as the page had them, which says which were misread
+    let shown = pack_planes(grid, &payload);
+    Some(Unpacked {
+        wrong: shown
+            .iter()
+            .zip(&tiles)
+            .filter(|(shown, read)| shown != read)
+            .count(),
+        tiles: grid.tiles(),
+        payload,
+    })
+}
+
+fn unpack_word(grid: Grid, sure: &[Sure]) -> Option<Unpacked> {
     let layout = layout(grid);
     let mut mixed = vec![0u8; grid.tiles()];
     mix(&mut mixed, &mut { MIX });
@@ -367,23 +547,55 @@ mod tests {
     }
 
     #[test]
-    fn frame_holds_what_the_check_bits_leave() {
-        // 17280 tiles of 6 bits, three in four of them data
-        assert_eq!(WIDE.capacity(), 17280 * 6 * 3 / 4 / 8);
-        assert_eq!(WIDE.capacity(), 9720);
+    fn frame_holds_what_the_check_bytes_leave() {
+        // 17280 tiles: 8640 bytes of symbols in 34 words with 64 check bytes each, 4320 bytes of colours in
+        // 17 words with 40
+        assert_eq!(WIDE.capacity(Code::ReedSolomon), 8640 - 34 * 64 + 4320 - 17 * 40);
+        assert_eq!(WIDE.capacity(Code::ReedSolomon), 10104);
         let small = Grid::new(Shape::Square, 4);
-        assert_eq!(small.capacity(), 648);
-        // a matrix whose bits do not come out in whole bytes: the bytes that are whole are the data, and
-        // what is left over are check bits
-        let odd = Grid::new(Shape::Classic, 7);
-        assert_eq!((odd.tiles(), odd.capacity()), (5148, 2895));
+        assert_eq!(small.capacity(Code::ReedSolomon), 576 - 3 * 64 + 288 - 2 * 40);
         for shape in Shape::ALL {
             for scale in SCALES {
                 let grid = Grid::new(shape, scale);
-                let (bits, data) = (grid.tiles() * BITS, 8 * grid.capacity());
+                let (symbols, colours) = grid.planes();
+                for plane in [symbols, colours] {
+                    let words = plane.words();
+                    assert_eq!(words.iter().sum::<usize>(), plane.bytes);
+                    assert!(
+                        words
+                            .iter()
+                            .all(|length| (plane.parity + 1..=255).contains(length))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_holds_what_the_check_bits_leave() {
+        // 17280 tiles of 6 bits, three in four of them data
+        assert_eq!(WIDE.capacity(Code::Ldpc), 17280 * 6 * 3 / 4 / 8);
+        assert_eq!(WIDE.capacity(Code::Ldpc), 9720);
+        let small = Grid::new(Shape::Square, 4);
+        assert_eq!(small.capacity(Code::Ldpc), 648);
+        // a matrix whose bits do not come out in whole bytes: the bytes that are whole are the data, and
+        // what is left over are check bits
+        let odd = Grid::new(Shape::Classic, 7);
+        assert_eq!((odd.tiles(), odd.capacity(Code::Ldpc)), (5148, 2895));
+        for shape in Shape::ALL {
+            for scale in SCALES {
+                let grid = Grid::new(shape, scale);
+                let (bits, data) = (grid.tiles() * BITS, 8 * grid.capacity(Code::Ldpc));
                 assert!(data * DATA.1 <= bits * DATA.0 && bits * DATA.0 < (data + 8) * DATA.1);
             }
         }
+    }
+
+    #[test]
+    fn page_has_check_bytes_unless_it_is_written_for_the_other_code() {
+        assert_eq!(Code::ALL, [Code::ReedSolomon, Code::Ldpc]);
+        // which holds somewhat more of a file in a frame
+        assert!(WIDE.capacity(Code::ReedSolomon) > WIDE.capacity(Code::Ldpc));
     }
 
     #[test]
@@ -428,37 +640,90 @@ mod tests {
 
     #[test]
     fn tiles_come_back_as_the_payload() {
-        for grid in [WIDE, Grid::new(Shape::Square, 4), Grid::new(Shape::Classic, 7)] {
-            let payload = bytes(grid.capacity(), 7);
-            let tiles = pack(grid, &payload);
-            assert_eq!(tiles.len(), grid.tiles());
-            assert!(tiles.iter().all(|tile| *tile < 64));
-            assert_eq!(likeliest(&certain(&tiles)), tiles);
-            let unpacked = unpack(grid, &certain(&tiles)).unwrap();
-            assert!(unpacked.payload == payload);
-            assert_eq!((unpacked.wrong, unpacked.tiles), (0, grid.tiles()));
+        for code in Code::ALL {
+            for grid in [WIDE, Grid::new(Shape::Square, 4), Grid::new(Shape::Classic, 7)] {
+                let payload = bytes(grid.capacity(code), 7);
+                let tiles = pack(grid, code, &payload);
+                assert_eq!(tiles.len(), grid.tiles());
+                assert!(tiles.iter().all(|tile| *tile < 64));
+                assert_eq!(likeliest(&certain(&tiles)), tiles);
+                let unpacked = unpack(grid, code, &certain(&tiles)).unwrap();
+                assert!(unpacked.payload == payload, "{code:?}");
+                assert_eq!((unpacked.wrong, unpacked.tiles), (0, grid.tiles()));
+            }
+            assert!(unpack(WIDE, code, &certain(&[0; 100])).is_none());
         }
-        assert!(unpack(WIDE, &certain(&[0; 100])).is_none());
+    }
+
+    #[test]
+    fn tiles_of_one_code_are_no_frame_of_the_other() {
+        let grid = Grid::new(Shape::Classic, 7);
+        for (code, other) in [(Code::ReedSolomon, Code::Ldpc), (Code::Ldpc, Code::ReedSolomon)] {
+            let tiles = pack(grid, code, &bytes(grid.capacity(code), 3));
+            assert!(
+                unpack(grid, other, &certain(&tiles)).is_none(),
+                "{code:?} as {other:?}"
+            );
+            assert!(unpack(grid, code, &certain(&tiles)).is_some());
+        }
     }
 
     #[test]
     fn tiles_of_an_empty_payload_are_mixed_all_the_same() {
-        let tiles = pack(WIDE, &vec![0; WIDE.capacity()]);
-        let mut counts = [0; 64];
-        for tile in &tiles {
-            counts[*tile as usize] += 1;
+        for code in Code::ALL {
+            let tiles = pack(WIDE, code, &vec![0; WIDE.capacity(code)]);
+            let mut counts = [0; 64];
+            for tile in &tiles {
+                counts[*tile as usize] += 1;
+            }
+            // 270 of each on average
+            assert!(
+                counts.iter().all(|count| (180..360).contains(count)),
+                "{code:?}: {counts:?}"
+            );
         }
-        // 270 of each on average
-        assert!(
-            counts.iter().all(|count| (180..360).contains(count)),
-            "{counts:?}"
-        );
     }
 
     #[test]
-    fn misread_tiles_are_put_right_up_to_a_point() {
-        let payload = bytes(WIDE.capacity(), 9);
-        let tiles = pack(WIDE, &payload);
+    fn misread_tiles_are_put_right_by_check_bytes_up_to_a_point() {
+        let code = Code::ReedSolomon;
+        let payload = bytes(WIDE.capacity(code), 9);
+        let tiles = pack(WIDE, code, &payload);
+        // a patch of 30 by 30 tiles is read as anything, as under a reflection
+        let mut damaged = tiles.clone();
+        for ((column, row), tile) in WIDE.cells().zip(&mut damaged) {
+            if (60..90).contains(&column) && (40..70).contains(&row) {
+                *tile = (*tile + 21) % 64;
+            }
+        }
+        let unpacked = unpack(WIDE, code, &certain(&damaged)).unwrap();
+        assert!(unpacked.payload == payload);
+        assert_eq!((unpacked.wrong, unpacked.tiles), (900, 17280));
+        // one tile in sixty all over the picture, each in a byte of colours of its own
+        let mut speckled = tiles.clone();
+        for tile in speckled.iter_mut().step_by(60) {
+            *tile ^= 0b10_1101;
+        }
+        let unpacked = unpack(WIDE, code, &certain(&speckled)).unwrap();
+        assert!(unpacked.payload == payload);
+        assert_eq!(unpacked.wrong, 288);
+        // how sure the reader is of a tile is nothing to check bytes: the tiles count as they are taken
+        let mut doubtful = certain(&speckled);
+        for tile in doubtful.iter_mut().step_by(60) {
+            *tile = tile.map(|bit| 0.01 * bit);
+        }
+        assert_eq!(unpack(WIDE, code, &doubtful).unwrap().wrong, 288);
+        // half the picture is beyond it
+        let mut lost = tiles;
+        lost[..8000].fill(0);
+        assert!(unpack(WIDE, code, &certain(&lost)).is_none());
+    }
+
+    #[test]
+    fn misread_tiles_are_put_right_by_check_bits_up_to_a_point() {
+        let code = Code::Ldpc;
+        let payload = bytes(WIDE.capacity(code), 9);
+        let tiles = pack(WIDE, code, &payload);
         // a patch of 20 by 20 tiles is read as anything and as surely as the others, as between two frames
         let mut damaged = tiles.clone();
         for ((column, row), tile) in WIDE.cells().zip(&mut damaged) {
@@ -466,7 +731,7 @@ mod tests {
                 *tile = (*tile + 21) % 64;
             }
         }
-        let unpacked = unpack(WIDE, &certain(&damaged)).unwrap();
+        let unpacked = unpack(WIDE, code, &certain(&damaged)).unwrap();
         assert!(unpacked.payload == payload);
         assert_eq!(unpacked.wrong, 400);
         // a patch four times as large that the reader makes nothing of, as under a reflection: nothing is
@@ -477,19 +742,20 @@ mod tests {
                 *tile = [0.0; BITS];
             }
         }
-        assert!(unpack(WIDE, &blind).unwrap().payload == payload);
-        // one tile in ten all over the picture is another, each less sure than the tiles that are right
+        assert!(unpack(WIDE, code, &blind).unwrap().payload == payload);
+        // one tile in ten all over the picture is another, each less sure than the tiles that are right:
+        // more than check bytes put right
         let mut doubtful = certain(&tiles);
         for tile in doubtful.iter_mut().step_by(10) {
             *tile = tile.map(|bit| -0.25 * bit);
         }
-        let unpacked = unpack(WIDE, &doubtful).unwrap();
+        let unpacked = unpack(WIDE, code, &doubtful).unwrap();
         assert!(unpacked.payload == payload);
         assert_eq!((unpacked.wrong, unpacked.tiles), (1728, 17280));
         // half the picture is beyond it
         let mut lost = tiles;
         lost[..8000].fill(0);
-        assert!(unpack(WIDE, &certain(&lost)).is_none());
+        assert!(unpack(WIDE, code, &certain(&lost)).is_none());
     }
 
     #[test]
@@ -538,13 +804,25 @@ mod tests {
     #[test]
     fn tiles_of_another_count_than_the_grid_has_are_no_frame() {
         let grid = Grid::new(Shape::Square, 4);
-        let payload = (0..grid.capacity()).map(|at| at as u8).collect::<Vec<_>>();
-        let mut tiles = pack(grid, &payload);
-        assert!(unpack(grid, &certain(&tiles)).map(|unpacked| unpacked.payload) == Some(payload));
-        // read with the wrong guess of what the matrix is: a tile too many, and one too few
-        tiles.push(0);
-        assert!(unpack(grid, &certain(&tiles)).is_none());
-        tiles.truncate(tiles.len() - 2);
-        assert!(unpack(grid, &certain(&tiles)).is_none());
+        for code in Code::ALL {
+            let payload = (0..grid.capacity(code)).map(|at| at as u8).collect::<Vec<_>>();
+            let mut tiles = pack(grid, code, &payload);
+            assert!(unpack(grid, code, &certain(&tiles)).map(|unpacked| unpacked.payload) == Some(payload));
+            // read with the wrong guess of what the matrix is: a tile too many, and one too few
+            tiles.push(0);
+            assert!(unpack(grid, code, &certain(&tiles)).is_none());
+            tiles.truncate(tiles.len() - 2);
+            assert!(unpack(grid, code, &certain(&tiles)).is_none());
+        }
+    }
+
+    #[test]
+    fn planes_that_are_a_whole_number_of_words_have_no_word_more() {
+        // 256 by 144 tiles less the corners: 18360 bytes of symbols, which are 72 words of 255 bytes, and
+        // 9180 bytes of colours, which are 36
+        let grid = Grid::new(Shape::Wide, 16);
+        let (symbols, colours) = grid.planes();
+        assert_eq!((symbols.words(), colours.words()), (vec![255; 72], vec![255; 36]));
+        assert_eq!(grid.capacity(Code::ReedSolomon), 18360 - 72 * 64 + 9180 - 36 * 40);
     }
 }

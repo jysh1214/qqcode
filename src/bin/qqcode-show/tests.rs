@@ -51,16 +51,28 @@ fn photograph(screen: &Mat, blur: f64) -> Result<Mat> {
 
 #[test]
 fn web_page_is_read_from_the_start_screen_to_the_whole_file() -> Result<()> {
+    // 5292 bytes a frame, 5265 of them of the file: 8 frames
+    page_is_read_whole(Code::ReedSolomon, 5292)
+}
+
+/// A page with check bits is read by the same reader, which is not told which of the two it is shown.
+#[test]
+fn web_page_with_check_bits_is_read_to_the_whole_file() -> Result<()> {
+    // 5103 bytes a frame, 5076 of them of the file: 8 frames
+    page_is_read_whole(Code::Ldpc, 5103)
+}
+
+fn page_is_read_whole(code: Code, capacity: usize) -> Result<()> {
     let file = bytes(40_000);
     let grid = Grid::new(Shape::Wide, 8);
     let format = Format {
         grid,
         rate: 15,
         spare: 25,
+        code,
     };
     let show = Show::new("notes.bin", &file, format);
-    // 5103 bytes a frame, 5076 of them of the file: 8 frames
-    assert_eq!((grid.capacity(), show.frames()), (5103, 8));
+    assert_eq!((grid.capacity(code), show.frames()), (capacity, 8));
     let mut pipeline = Pipeline::new();
     // what the page puts on the screen, seen in perspective and a little out of focus
     let mut take = |frame: Option<u64>| -> Result<Outcome> {
@@ -132,12 +144,21 @@ fn options_are_checked() {
         (cli.shape, cli.scale, cli.rate, cli.spare, cli.ask),
         (Shape::Wide, 11, 15, 10, false)
     );
+    // check bytes unless the page is written for the other code
+    assert_eq!(cli.code, Code::ReedSolomon);
+    let other = parse(&["--html", "show.html", "--code", "ldpc"]).unwrap();
+    assert_eq!(other.code, Code::Ldpc);
+    assert_eq!(
+        parse(&["--html", "show.html", "--code", "rs"]).unwrap().code,
+        Code::ReedSolomon
+    );
     // a page is all there is to show a file on
     assert!(parse(&[]).is_err());
     for wrong in [
         &["--scale", "3"][..],
         &["--scale", "25"],
         &["--shape", "round"],
+        &["--code", "hamming"],
         &["--rate", "0"],
         &["--rate", "61"],
         &["--spare", "401"],

@@ -5,6 +5,7 @@
 //! cargo run --release --example camera                      # a sharp camera, the wide matrix, every scale
 //! cargo run --release --example camera -- --camera webcam   # a webcam as one was measured
 //! cargo run --release --example camera -- --scales 14,16,18 --frames 40
+//! cargo run --release --example camera -- --code ldpc       # a page with check bits
 //! cargo run --release --example camera -- --known           # the reading of the tiles alone
 //! ```
 //!
@@ -29,7 +30,7 @@ use opencv::prelude::*;
 use qqcode::packet::{Frame, OVERHEAD, Origin};
 use qqcode::scan::Scanner;
 use qqcode::sight;
-use qqcode::tiles::{self, Grid, PITCH, SCALES, Shape};
+use qqcode::tiles::{self, Code, Grid, PITCH, SCALES, Shape};
 
 /// The frames of the camera.
 const WIDTH: usize = 1920;
@@ -87,6 +88,9 @@ struct Cli {
     camera: Model,
     #[arg(long, value_enum, default_value = "wide")]
     shape: Shape,
+    /// What the frames of the page are put right by
+    #[arg(long, value_enum, default_value = "rs")]
+    code: Code,
     /// The scales to try, as `--scale` of qqcode-show has them; all of them if none is given
     #[arg(long, value_delimiter = ',')]
     scales: Vec<usize>,
@@ -377,9 +381,9 @@ fn main() -> Result<()> {
         cli.scales.clone()
     };
     println!(
-        "camera: {:?}, {WIDTH}x{HEIGHT}, a lens that bends by {} in a hundred; page: {:?}, {} frames a second; {} \
-         frames of each scale",
-        cli.camera, cli.bend, cli.shape, cli.rate, cli.frames
+        "camera: {:?}, {WIDTH}x{HEIGHT}, a lens that bends by {} in a hundred; page: {:?}, {:?}, {} frames a \
+         second; {} frames of each scale",
+        cli.camera, cli.bend, cli.shape, cli.code, cli.rate, cli.frames
     );
     let origin = Origin {
         checksum: 0x5eed_f00d,
@@ -392,7 +396,7 @@ fn main() -> Result<()> {
             "a matrix has the scales 4 to 24, not {scale}"
         );
         let grid = Grid::new(cli.shape, scale);
-        let packet = grid.capacity() - OVERHEAD;
+        let packet = grid.capacity(cli.code) - OVERHEAD;
         let scanner = Scanner::default();
         let (next, tally, pixels) = (AtomicUsize::new(0), Mutex::new(Tally::default()), Mutex::new(0.0));
         std::thread::scope(|scope| -> Result<()> {
@@ -412,14 +416,14 @@ fn main() -> Result<()> {
                                 sequence: index as u32,
                                 bytes: (0..packet).map(|_| (rng.next() >> 32) as u8).collect(),
                             };
-                            let values = tiles::pack(grid, &frame.encode(grid.capacity()));
+                            let values = tiles::pack(grid, cli.code, &frame.encode(grid.capacity(cli.code)));
                             let (seen, tile, corners) = shoot(grid, &values, &camera, cli.bend, &mut rng)?;
                             *pixels.lock().unwrap_or_else(PoisonError::into_inner) = tile;
                             if cli.known {
                                 let begun = Instant::now();
                                 let sure = read_known(&seen, grid, &corners)?;
                                 let reading = begun.elapsed();
-                                let unpacked = tiles::unpack(grid, &sure);
+                                let unpacked = tiles::unpack(grid, cli.code, &sure);
                                 let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
                                 for (taken, shown) in tiles::likeliest(&sure).iter().zip(&values) {
                                     tally.symbols += usize::from(taken >> 2 != shown >> 2);

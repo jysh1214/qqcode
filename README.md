@@ -73,11 +73,12 @@ qqcode-show assets/sample.txt --html show.html                       # 176x99 ti
 qqcode-show assets/sample.bin --html show.html --scale 16 --rate 12  # more tiles, for a sharp camera
 qqcode-show assets/sample.bin --html show.html --rate 7              # for a camera at 15 frames a second
 qqcode-show assets/sample.bin --html show.html --shape classic       # for a camera with frames of 4:3
+qqcode-show assets/sample.bin --html show.html --code ldpc           # for tiles that the camera hardly reads
 qqcode-show sample.bin.checksums.txt --html list.html                # the checksums, to go ahead of the file
 ```
 
-The page shows a matrix of coloured tiles, frame after frame without end: 9.7 kB of the file in a frame and
-145 kB a second by default. Any frames that are enough make the file, so one that the camera misses costs
+The page shows a matrix of coloured tiles, frame after frame without end: 10 kB of the file in a frame and
+151 kB a second by default. Any frames that are enough make the file, so one that the camera misses costs
 nothing.
 
 **What a file arrives fastest by: a matrix that fills the frames of the camera from edge to edge.** How
@@ -94,6 +95,14 @@ With that, `--scale` is raised for as long as the file arrives faster. The previ
 frame had to be put right, and how fast the file arrives; a matrix of too many tiles is not read at all.
 A wide matrix fills a frame of 4:3 from left to right and leaves a quarter of it unused, which a matrix
 of `--shape classic` does not. What one webcam read most by is [below](#measured-with-a-webcam).
+
+**What a frame is put right by: `--code`.** A camera misreads some of the tiles of a frame, and the frame
+has what puts them right: Reed-Solomon check bytes, `--code rs`, unless the page is written with `--code
+ldpc` for a low-density parity-check code. That one holds four in a hundred less of the file in a frame,
+takes more to compute, and reads a frame of which about three times as many tiles are misread. It is for a
+matrix of as many tiles as the camera can just tell apart, where frames with check bytes are lost, and
+check bytes are for a matrix that the camera reads well. `qqcode` reads either and is not told which: it
+finds out from the first frame.
 
 **The rule of thumb for `--rate`: half of the frames a second that the camera takes.** That is 7 for a
 camera at 15, 15 for one at 30 and 30 for one at 60; `qqcode` says what the camera takes when it starts,
@@ -118,7 +127,7 @@ What arrived of a file a second, by camera and by what was done to get it:
 
 | Camera | Heuristic | kB/s |
 | --- | --- | --- |
-| Logitech webcam (USB 046d:081b), 1280x960 | `--scale 10 --rate 15`, `--camera-rate 30` | over 100 |
+| Logitech webcam (USB 046d:081b), 1280x960 | `--code ldpc --scale 10 --rate 15`, `--camera-rate 30` | over 100 |
 
 ## Tests
 

@@ -4,7 +4,8 @@
 //! at the size the matrix has on the page, and then read tile by tile: how like each of the sixteen symbols
 //! a tile looks, and how near its light is to each of the four colours. What comes of that is not a symbol
 //! and a colour for the tile but how sure each of its six bits is, which is what the check bits of a frame
-//! ([`crate::ldpc`]) put it right from.
+//! ([`crate::ldpc`]) put it right from, and what the check bytes ([`crate::rs`]) take the likelier value
+//! of. Which of the two a page has is found by trying, the one first that the frames before had.
 //!
 //! A lens bends what the four corners can't account for, by a few pixels in the middle of a large matrix.
 //! So no tile is read where it ought to be, but where it is found. One tile can't tell: a symbol that is
@@ -20,7 +21,7 @@ use opencv::imgproc;
 use opencv::prelude::*;
 
 use crate::packet::Frame;
-use crate::tiles::{self, ANCHOR, Grid, MODULE, PITCH, SCALES, SUB, Shape, Sure, TILE};
+use crate::tiles::{self, ANCHOR, Code, Grid, MODULE, PITCH, SCALES, SUB, Shape, Sure, TILE};
 
 /// A finder pattern in a frame: its middle and how many pixels it is across.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,13 +31,15 @@ pub struct Finder {
     pub size: f32,
 }
 
-/// Which matrix the frames show and which way up, once one of them has been read: the next ones are tried
-/// that way first.
+/// Which matrix the frames show, which way up and what they are put right by, once one of them has been
+/// read: the next ones are tried that way first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lock {
     pub grid: Grid,
     /// How many quarter turns the camera sees the matrix turned by
     turn: usize,
+    /// What the frames are put right by; of a matrix that is only guessed at, the code that is tried first
+    pub code: Code,
 }
 
 /// A matrix that is made out in a frame.
@@ -127,12 +130,16 @@ fn candidates(corners: &[Finder; 4]) -> Vec<Lock> {
         grids.sort_by(|a, b| a.0.total_cmp(&b.0));
         // upright is what a camera nearly always is: more guesses for that
         let guesses = if turn == 0 { 3 } else { 1 };
-        ranked.extend(
-            grids
-                .into_iter()
-                .take(guesses)
-                .map(|(off, grid)| (off + turn as f32, Lock { grid, turn })),
-        );
+        ranked.extend(grids.into_iter().take(guesses).map(|(off, grid)| {
+            (
+                off + turn as f32,
+                Lock {
+                    grid,
+                    turn,
+                    code: Code::ALL[0],
+                },
+            )
+        }));
     }
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
     ranked.into_iter().map(|(_, lock)| lock).collect()
@@ -146,20 +153,22 @@ pub fn read(frame: &Mat, finders: &[Finder], hint: Option<Lock>) -> Result<Optio
     };
     let seen = corners.map(|finder| Point2f::new(finder.x, finder.y));
     let mut tries = candidates(&corners);
+    // the code that the frames before were put right by is tried first, whatever the matrix
+    let first = hint.map_or(Code::ALL[0], |hint| hint.code);
     if let Some(hint) = hint {
-        tries.retain(|lock| *lock != hint);
+        tries.retain(|lock| (lock.grid, lock.turn) != (hint.grid, hint.turn));
         tries.insert(0, hint);
     }
     for lock in tries {
         // the corner that the frame shows top-left is the matrix's own top-left after so many turns
         let own = std::array::from_fn(|corner| seen[(corner + lock.turn) % 4]);
-        let Some(reading) = attempt(frame, &own, lock.grid)? else {
+        let Some((reading, code)) = attempt(frame, &own, lock.grid, first)? else {
             continue;
         };
         return Ok(Some(Sighted {
             outline: reading.outline,
             frame: Some(reading.frame),
-            lock: Some(lock),
+            lock: Some(Lock { code, ..lock }),
             tiles: lock.grid.columns.max(lock.grid.rows),
             wrong: reading.wrong,
         }));
@@ -185,8 +194,10 @@ struct Reading {
     wrong: f32,
 }
 
-/// Reads the frame as a matrix of `grid` whose finder patterns are at `anchors`.
-fn attempt(frame: &Mat, anchors: &[Point2f; 4], grid: Grid) -> Result<Option<Reading>> {
+/// Reads the frame as a matrix of `grid` whose finder patterns are at `anchors`, and says what it was put
+/// right by. Its tiles are read once and tried as a frame of each code, of `first` before the other: what
+/// is a frame of one is none of the other, and is found to be none at little cost.
+fn attempt(frame: &Mat, anchors: &[Point2f; 4], grid: Grid, first: Code) -> Result<Option<(Reading, Code)>> {
     let flat_anchors = grid.anchors().map(|(x, y)| Point2f::new(x, y));
     let seen = Vector::<Point2f>::from_slice(anchors);
     let own = Vector::<Point2f>::from_slice(&flat_anchors);
@@ -206,10 +217,14 @@ fn attempt(frame: &Mat, anchors: &[Point2f; 4], grid: Grid) -> Result<Option<Rea
         return Ok(None);
     }
     let sure = read_tiles(flat.data_bytes()?, grid);
-    let Some(unpacked) = tiles::unpack(grid, &sure) else {
-        return Ok(None);
-    };
-    let Some(frame) = Frame::parse(&unpacked.payload) else {
+    let codes = [first]
+        .into_iter()
+        .chain(Code::ALL.into_iter().filter(|code| *code != first));
+    let read = codes.into_iter().find_map(|code| {
+        let unpacked = tiles::unpack(grid, code, &sure)?;
+        Some((Frame::parse(&unpacked.payload)?, unpacked, code))
+    });
+    let Some((frame, unpacked, code)) = read else {
         return Ok(None);
     };
 
@@ -219,11 +234,12 @@ fn attempt(frame: &Mat, anchors: &[Point2f; 4], grid: Grid) -> Result<Option<Rea
     let back = imgproc::get_perspective_transform_def(&own, &seen)?;
     let mut outline = Vector::<Point2f>::new();
     core::perspective_transform(&Vector::<Point2f>::from_slice(&edges), &mut outline, &back)?;
-    Ok(Some(Reading {
+    let reading = Reading {
         frame,
         outline: std::array::from_fn(|corner| outline.get(corner).expect("four corners")),
         wrong: unpacked.wrong as f32 / unpacked.tiles as f32,
-    }))
+    };
+    Ok(Some((reading, code)))
 }
 
 /// For each of the eight patterns, whether each of the sixteen sub-cells is lit (1) or dark (-1).
@@ -865,11 +881,13 @@ mod tests {
         picture
     }
 
+    /// The tiles of a frame with check bytes, which are put right from fewer misread tiles than one with
+    /// check bits: what is read well enough for them is read well enough.
     fn values(grid: Grid, seed: u8) -> Vec<u8> {
-        let payload = (0..grid.capacity())
+        let payload = (0..grid.capacity(Code::ReedSolomon))
             .map(|at| (at as u8).wrapping_mul(31).wrapping_add(seed))
             .collect::<Vec<_>>();
-        tiles::pack(grid, &payload)
+        tiles::pack(grid, Code::ReedSolomon, &payload)
     }
 
     #[test]
@@ -908,7 +926,9 @@ mod tests {
             guesses[0],
             Lock {
                 grid: Grid::new(Shape::Wide, 11),
-                turn: 0
+                turn: 0,
+                // a matrix that is guessed at is tried with check bytes first
+                code: Code::ReedSolomon
             }
         );
         // the next sizes and the other ways up come after
@@ -985,7 +1005,7 @@ mod tests {
         let wrong = read.iter().zip(&values).filter(|(a, b)| a != b).count();
         // a tile here and there, which the check bits make up for
         assert!(wrong * 100 < values.len(), "{wrong} of {}", values.len());
-        assert!(tiles::unpack(grid, &sure).is_some());
+        assert!(tiles::unpack(grid, Code::ReedSolomon, &sure).is_some());
         Ok(())
     }
 
@@ -1043,7 +1063,7 @@ mod tests {
         let read = tiles::likeliest(&sure);
         let wrong = read.iter().zip(&values).filter(|(a, b)| a != b).count();
         assert!(wrong * 50 < values.len(), "{wrong} of {}", values.len());
-        assert!(tiles::unpack(grid, &sure).is_some());
+        assert!(tiles::unpack(grid, Code::ReedSolomon, &sure).is_some());
         Ok(())
     }
 
@@ -1080,7 +1100,7 @@ mod tests {
         let read = tiles::likeliest(&sure);
         let wrong = read.iter().zip(&values).filter(|(a, b)| a != b).count();
         assert!(wrong * 100 < values.len(), "{wrong} of {}", values.len());
-        assert!(tiles::unpack(grid, &sure).is_some());
+        assert!(tiles::unpack(grid, Code::ReedSolomon, &sure).is_some());
         Ok(())
     }
 

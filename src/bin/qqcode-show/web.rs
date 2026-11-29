@@ -20,7 +20,7 @@ use qqcode::crc::Checksum;
 use qqcode::digest::{self, Digests};
 use qqcode::fountain::{self, Plan, Schedule};
 use qqcode::packet::{OVERHEAD, Origin};
-use qqcode::tiles::{self, Grid};
+use qqcode::tiles::{self, Code, Grid};
 #[cfg(test)]
 use qqcode::{fountain::Encoder, packet::Frame};
 
@@ -37,6 +37,16 @@ pub struct Format {
     pub rate: u32,
     /// Sums that a round shows on top of the packets of a block, in a hundred
     pub spare: usize,
+    /// What a frame is put right by
+    pub code: Code,
+}
+
+/// What the page calls a code, and the command line.
+fn name_of(code: Code) -> &'static str {
+    match code {
+        Code::ReedSolomon => "rs",
+        Code::Ldpc => "ldpc",
+    }
 }
 
 /// A file as the page shows it, for the tests: the library's own account of what the JavaScript of the
@@ -44,6 +54,7 @@ pub struct Format {
 #[cfg(test)]
 pub struct Show<'a> {
     pub grid: Grid,
+    code: Code,
     pub origin: Origin,
     name: &'a str,
     encoder: Encoder<'a>,
@@ -54,9 +65,11 @@ pub struct Show<'a> {
 impl<'a> Show<'a> {
     pub fn new(name: &'a str, bytes: &'a [u8], format: Format) -> Self {
         let origin = Origin::of(bytes);
-        let encoder = Encoder::new(bytes, origin.checksum, format.grid.capacity() - OVERHEAD);
+        let packet = format.grid.capacity(format.code) - OVERHEAD;
+        let encoder = Encoder::new(bytes, origin.checksum, packet);
         Self {
             grid: format.grid,
+            code: format.code,
             origin,
             name,
             schedule: Schedule::new(encoder.plan().clone(), format.spare),
@@ -91,7 +104,8 @@ impl<'a> Show<'a> {
 
     /// The tiles of that frame, as [`tiles::pack`] has them.
     pub fn tiles(&self, frame: Option<u64>) -> Vec<u8> {
-        tiles::pack(self.grid, &self.frame(frame).encode(self.grid.capacity()))
+        let capacity = self.grid.capacity(self.code);
+        tiles::pack(self.grid, self.code, &self.frame(frame).encode(capacity))
     }
 }
 
@@ -143,7 +157,8 @@ pub fn page(name: &str, origin: Origin, held: Option<&[u8]>, format: Format) -> 
     let meta = format!(
         "{{\"name\":\"{}\",\"checksum\":{},\"length\":{},\"embedded\":{},\"pace\":{},\"plan\":{{\"block\":{},\
          \"group\":{},\"spare\":{},\"again\":{}}},\"colours\":[{}],\"matrix\":{{\"columns\":{},\"rows\":{},\"pitch\":{},\
-         \"sub\":{},\"border\":{},\"anchor\":{},\"module\":{},\"bits\":{},\"data\":[{},{}]}}}}",
+         \"sub\":{},\"border\":{},\"anchor\":{},\"module\":{},\"code\":\"{}\",\"symbolParity\":{},\
+         \"colourParity\":{},\"bits\":{},\"data\":[{},{}]}}}}",
         json(name),
         origin.checksum,
         origin.length,
@@ -161,6 +176,9 @@ pub fn page(name: &str, origin: Origin, held: Option<&[u8]>, format: Format) -> 
         tiles::BORDER,
         tiles::ANCHOR,
         tiles::MODULE,
+        name_of(format.code),
+        tiles::SYMBOL_PARITY,
+        tiles::COLOUR_PARITY,
         tiles::BITS,
         tiles::DATA.0,
         tiles::DATA.1,
@@ -264,7 +282,7 @@ fn span(seconds: u64) -> String {
 /// What a page that was written shows, and what it asks of the screen and of the camera.
 fn summary(to: &Path, name: &str, origin: Origin, held: bool, format: Format) -> String {
     let grid = format.grid;
-    let packet = grid.capacity() - OVERHEAD;
+    let packet = grid.capacity(format.code) - OVERHEAD;
     let schedule = Schedule::new(Plan::new(origin.length, packet), format.spare);
     let rate = format.rate as u64;
     let time = |frames: u64| span(frames.div_ceil(rate));
@@ -282,8 +300,8 @@ fn summary(to: &Path, name: &str, origin: Origin, held: bool, format: Format) ->
          every frame is read\n\
          the first round is {} frames, {}, with {} sums to spare in a hundred; the rounds after it are sums \
          alone, {}, {} each; {file}\n\
-         matrix of {}x{} tiles, {}x{} px: best shown at that size or a whole multiple of it, and filling the \
-         frames of the camera",
+         matrix of {}x{} tiles with {}, {}x{} px: best shown at that size or a whole multiple of it, and \
+         filling the frames of the camera",
         to.display(),
         origin.length,
         schedule.plan().symbols(),
@@ -296,6 +314,10 @@ fn summary(to: &Path, name: &str, origin: Origin, held: bool, format: Format) ->
         time(schedule.again()),
         grid.columns,
         grid.rows,
+        match format.code {
+            Code::ReedSolomon => "check bytes",
+            Code::Ldpc => "check bits",
+        },
         grid.width(),
         grid.height(),
     )
@@ -326,6 +348,7 @@ mod tests {
             grid: Grid::new(shape, scale),
             rate: 15,
             spare: 25,
+            code: Code::ReedSolomon,
         }
     }
 
@@ -371,7 +394,7 @@ mod tests {
             "{{\"name\":\"notes.bin\",\"checksum\":{},\"length\":1000,\"embedded\":true,\"pace\":20,\"plan\":{{\"block\":512,\
              \"group\":16,\"spare\":25,\"again\":10}},\"colours\":[[255,255,255],[0,255,255],[255,0,255],[255,255,0]],\
              \"matrix\":{{\"columns\":176,\"rows\":99,\"pitch\":9,\"sub\":2,\"border\":4,\"anchor\":6,\"module\":6,\
-             \"bits\":6,\"data\":[3,4]}}}}",
+             \"code\":\"rs\",\"symbolParity\":64,\"colourParity\":40,\"bits\":6,\"data\":[3,4]}}}}",
             origin.checksum
         )));
         // a page that asks for its file has all of that but the file
@@ -386,10 +409,10 @@ mod tests {
     fn show_is_the_start_screen_and_then_the_packets_by_turns() {
         let file = bytes(3000);
         let square = format(Shape::Square, 4);
-        // 648 bytes a frame, 27 of which are not the packet
-        assert_eq!(square.grid.capacity(), 648);
+        // 592 bytes a frame, 27 of which are not the packet
+        assert_eq!(square.grid.capacity(square.code), 592);
         let show = Show::new("notes.bin", &file, square);
-        assert_eq!(show.frames(), 5);
+        assert_eq!(show.frames(), 6);
         assert_eq!(
             show.frame(None),
             Frame::Start {
@@ -406,7 +429,7 @@ mod tests {
         else {
             panic!("a packet");
         };
-        assert_eq!((block, sequence, &bytes[..]), (0, 2, &file[1242..1863]));
+        assert_eq!((block, sequence, &bytes[..]), (0, 2, &file[1130..1695]));
         assert!(matches!(
             show.frame(Some(1000)),
             Frame::Packet { sequence: 1000, .. }
@@ -483,14 +506,34 @@ mod tests {
         );
         assert_eq!(
             text,
+            "wrote show.html: notes.bin, 3000000 bytes in 298 frames of 10077 bytes, 15 a second: 151 kB a second, \
+             20 s if every frame is read\n\
+             the first round is 373 frames, 25 s, with 25 sums to spare in a hundred; the rounds after it are \
+             sums alone, 75 frames, 5 s each; the file is in the page\n\
+             matrix of 176x99 tiles with check bytes, 1592x899 px: best shown at that size or a whole multiple \
+             of it, and filling the frames of the camera"
+        );
+        // the other code holds somewhat less in a frame, and the page says which it has
+        let text = summary(
+            Path::new("show.html"),
+            "notes.bin",
+            origin,
+            true,
+            Format {
+                code: Code::Ldpc,
+                ..format(Shape::Wide, 11)
+            },
+        );
+        assert_eq!(
+            text,
             "wrote show.html: notes.bin, 3000000 bytes in 310 frames of 9693 bytes, 15 a second: 145 kB a second, \
              21 s if every frame is read\n\
              the first round is 388 frames, 26 s, with 25 sums to spare in a hundred; the rounds after it are \
              sums alone, 78 frames, 6 s each; the file is in the page\n\
-             matrix of 176x99 tiles, 1592x899 px: best shown at that size or a whole multiple of it, and filling \
-             the frames of the camera"
+             matrix of 176x99 tiles with check bits, 1592x899 px: best shown at that size or a whole multiple \
+             of it, and filling the frames of the camera"
         );
-        // ten thousand million bytes: 2015 blocks in 126 groups, of which the page reads one at a time
+        // ten thousand million bytes: 1939 blocks in 122 groups, of which the page reads one at a time
         let long = Origin {
             checksum: 1,
             length: 10_000_000_000,
@@ -504,11 +547,11 @@ mod tests {
         );
         assert!(
             text.starts_with(
-                "wrote show.html: disk.img, 10000000000 bytes in 1031673 frames of 9693 bytes, 15 a second: 145 kB a \
-                 second, 23 h 50 min if every frame is read\n\
-                 the first round is 1289600 frames, 23 h 52 min, with 25 sums to spare in a hundred; the rounds \
-                 after it are sums alone, 257920 frames, 4 h 46 min each; the page asks for the file when it is \
-                 opened, and reads it 80 MB at a time\n"
+                "wrote show.html: disk.img, 10000000000 bytes in 992359 frames of 10077 bytes, 15 a second: 151 kB a \
+                 second, 22 h 57 min if every frame is read\n\
+                 the first round is 1240557 frames, 22 h 58 min, with 25 sums to spare in a hundred; the rounds \
+                 after it are sums alone, 248192 frames, 4 h 35 min each; the page asks for the file when it is \
+                 opened, and reads it 83 MB at a time\n"
             ),
             "{text}"
         );
@@ -539,11 +582,24 @@ mod tests {
     /// it. It takes a JavaScript engine to find out, and the test says so and passes if there is none.
     #[test]
     fn page_computes_the_tiles_that_the_library_does() {
-        // 18 blocks, so two groups, the last symbol short, and a name that is cut in the middle of a
-        // character
-        let file = bytes(5_495_352);
-        let square = format(Shape::Square, 4);
-        let name = format!("{}ü.bin", "n".repeat(618));
+        tiles_of_the_page_are_those_of_the_library(Code::ReedSolomon, 5_000_123, 540);
+    }
+
+    /// The same of a page with check bits, whose frames hold less: a file of as many packets, and a name
+    /// that is cut in the middle of a character.
+    #[test]
+    fn page_computes_the_tiles_that_the_library_does_with_check_bits() {
+        tiles_of_the_page_are_those_of_the_library(Code::Ldpc, 5_495_352, 618);
+    }
+
+    fn tiles_of_the_page_are_those_of_the_library(code: Code, length: usize, letters: usize) {
+        // 18 blocks, so two groups, the last symbol short, and a long name
+        let file = bytes(length);
+        let square = Format {
+            code,
+            ..format(Shape::Square, 4)
+        };
+        let name = format!("{}ü.bin", "n".repeat(letters));
         let show = Show::new(&name, &file, square);
         assert_eq!(show.frames(), 8850);
         // the first group and its sums, the second group, the end of a round and the rounds after it
@@ -577,7 +633,11 @@ mod tests {
               if (show.fountain.held.size > 2) throw new Error("more than two groups of the file are held");
             }
         "#;
-        let dir = std::env::temp_dir().join(format!("qqcode-show-page-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "qqcode-show-page-{}-{}",
+            name_of(code),
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("driver.js"), driver).unwrap();
         fs::write(dir.join("file.bin"), &file).unwrap();

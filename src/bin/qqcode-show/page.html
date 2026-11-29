@@ -24,8 +24,67 @@
 <script>
 "use strict";
 // What qqcode-show computes in Rust for its tests is computed here for the screen: src/tiles.rs,
-// src/fountain.rs, src/packet.rs and src/ldpc.rs say why, this says it again in JavaScript, and the two have
+// src/fountain.rs, src/packet.rs, src/rs.rs and src/ldpc.rs say why, this says it again in JavaScript, and the two have
 // to agree to the bit.
+
+// ---- Reed-Solomon over GF(256), src/rs.rs
+const EXP = new Uint8Array(510), LOG = new Uint8Array(256);
+for (let power = 0, value = 1; power < 255; power++) {
+  EXP[power] = EXP[power + 255] = value;
+  LOG[value] = power;
+  value <<= 1;
+  if (value & 0x100) value ^= 0x11d;
+}
+const multiply = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+
+function generator(parity) {
+  const poly = [1];
+  for (let root = 0; root < parity; root++) {
+    poly.push(0);
+    for (let index = poly.length - 1; index >= 1; index--) poly[index] ^= multiply(poly[index - 1], EXP[root % 255]);
+  }
+  return Uint8Array.from(poly.slice(1));
+}
+
+function checkBytes(data, poly) {
+  const parity = poly.length, check = new Uint8Array(parity);
+  for (const byte of data) {
+    const factor = byte ^ check[0];
+    check.copyWithin(0, 1);
+    check[parity - 1] = 0;
+    if (factor) for (let index = 0; index < parity; index++) check[index] ^= multiply(poly[index], factor);
+  }
+  return check;
+}
+
+// ---- the planes of a frame, src/tiles.rs
+function wordLengths(bytes) {
+  const count = Math.ceil(bytes / 255), lengths = [];
+  for (let word = 0; word < count; word++) lengths.push(Math.floor(bytes / count) + (word < bytes % count ? 1 : 0));
+  return lengths;
+}
+
+function planeData(bytes, parity) {
+  return bytes - wordLengths(bytes).length * parity;
+}
+
+function encodePlane(data, bytes, poly) {
+  const parity = poly.length, words = [];
+  let at = 0;
+  for (const length of wordLengths(bytes)) {
+    const word = new Uint8Array(length), own = data.subarray(at, at + length - parity);
+    word.set(own);
+    word.set(checkBytes(own, poly), length - parity);
+    words.push(word);
+    at += length - parity;
+  }
+  const plane = new Uint8Array(bytes);
+  let next = 0;
+  for (let place = 0; words.length && place < words[0].length; place++) {
+    for (const word of words) if (place < word.length) plane[next++] = word[place];
+  }
+  return plane;
+}
 
 // ---- the check bits of a frame, src/ldpc.rs
 // the sequence of numbers that a code is made from
@@ -121,15 +180,42 @@ class Matrix {
       }
     }
     this.tiles = this.cells.length;
-    this.capacity = Math.floor(Math.floor(this.tiles * this.bits * this.data[0] / this.data[1]) / 8);
-    this.code = new Code(this.tiles * this.bits, 8 * this.capacity);
-    // the place among the bits of the tiles that each bit of a code word has
-    this.places = order(draw(0x6c078965), this.tiles * this.bits);
+    // what a frame is put right by: check bytes in two planes, or the check bits of one code word
+    if (this.code === "ldpc") {
+      this.capacity = Math.floor(Math.floor(this.tiles * this.bits * this.data[0] / this.data[1]) / 8);
+      this.word = new Code(this.tiles * this.bits, 8 * this.capacity);
+      // the place among the bits of the tiles that each bit of a code word has
+      this.places = order(draw(0x6c078965), this.tiles * this.bits);
+    } else {
+      this.symbolBytes = Math.floor(this.tiles / 2);
+      this.colourBytes = Math.floor(this.tiles / 4);
+      this.symbolPoly = generator(this.symbolParity);
+      this.colourPoly = generator(this.colourParity);
+      this.symbolData = planeData(this.symbolBytes, this.symbolParity);
+      this.capacity = this.symbolData + planeData(this.colourBytes, this.colourParity);
+    }
   }
 
   // the tiles of the frame that holds `payload`: its symbol times four plus its colour for every cell
   pack(payload) {
-    const word = this.code.encode(payload), tiles = new Uint8Array(this.tiles);
+    return this.code === "ldpc" ? this.packWord(payload) : this.packPlanes(payload);
+  }
+
+  packPlanes(payload) {
+    const symbols = encodePlane(payload.subarray(0, this.symbolData), this.symbolBytes, this.symbolPoly);
+    const colours = encodePlane(payload.subarray(this.symbolData), this.colourBytes, this.colourPoly);
+    mix(colours, mix(symbols, 0x9e3779b9 | 0));
+    const tiles = new Uint8Array(this.tiles);
+    for (let tile = 0; tile < this.tiles; tile++) {
+      const symbol = (tile >> 1) < symbols.length ? (symbols[tile >> 1] >> (4 - 4 * (tile % 2))) & 15 : 0;
+      const colour = (tile >> 2) < colours.length ? (colours[tile >> 2] >> (6 - 2 * (tile % 4))) & 3 : 0;
+      tiles[tile] = symbol << 2 | colour;
+    }
+    return tiles;
+  }
+
+  packWord(payload) {
+    const word = this.word.encode(payload), tiles = new Uint8Array(this.tiles);
     for (let bit = 0; bit < word.length; bit++) {
       if (word[bit]) tiles[Math.floor(this.places[bit] / this.bits)] |= 1 << (this.bits - 1 - this.places[bit] % this.bits);
     }
