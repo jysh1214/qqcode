@@ -46,6 +46,8 @@ qqcode -o sample.bin --check sample.bin.checksums.txt    # held against the chec
 qqcode --threads 4 --buffer 64 > sample.bin              # on a machine with little memory
 qqcode --camera-size 1280x720 > sample.bin               # smaller frames
 qqcode --camera-rate 60 > sample.bin                     # a camera that has sixty frames a second
+qqcode -o sample.bin --watch seen                        # with a record of how the reading went
+qqcode -o sample.bin --rest-every 30 --rest-for 5        # a camera that gets warm: five minutes off in 35
 qqcode recording.mp4 > sample.bin                        # a video of the show instead of a camera
 qqcode 'frame_%04d.png' > sample.bin                     # or pictures of it
 ```
@@ -59,6 +61,20 @@ qqcode 'frame_%04d.png' > sample.bin                     # or pictures of it
   its page, megabyte by megabyte.
 - `--preview` shows what the camera sees, for pointing it, with the pixels that a tile gets and how fast
   the file arrives; `q` quits.
+- `--rest-every 30` lets the camera rest after every 30 minutes of taking frames, for the five minutes that
+  `--rest-for` says unless it says otherwise. A webcam that gets warm over the hours of a long file takes
+  frames that are less sharp, and is read worse and worse until it has cooled down: `--watch` shows that
+  as a share of tiles put right that climbs while the corners of the matrix stay where they are. The
+  camera is switched off while it rests. The page goes on meanwhile, so what it shows then is missed and
+  comes back with the rounds after the first, which takes them longer.
+- `--watch seen` keeps a record of the run in the directory `seen`, for finding out afterwards why the
+  reading got better or worse over the hours: every minute a line in `seen/watch.log`, and the two frames
+  that the camera took after it as pictures, some 2 MB each. A line says how many frames showed the page,
+  how many of those were read, how many tiles in a hundred were put right in them, and where the corners
+  of the matrix were:
+  `2026-11-29 14:45:08 UTC | 1800 frames, 1794 with the page, 902 read, 897 new | 9.4 % put right, 13.1 %
+  at most | 8.7 px a tile | corners (33,235) (1210,188) (1244,852) (35,873) | the frames after it:
+  20261129-144508-1.png, 20261129-144508-2.png`.
 - `--camera-rate` is how many frames a second the camera is asked for, 30 unless it says otherwise. A
   camera gives the nearest rate that it has at its size, and `qqcode` says which when it starts:
   `camera 0: 1280x960 frames, 30 a second`. The page can be no faster than the camera lets it: the rule

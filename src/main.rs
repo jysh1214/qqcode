@@ -8,19 +8,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Parser;
 use opencv::core::{Mat, Size};
 use opencv::prelude::*;
-use opencv::videoio;
+use opencv::{imgcodecs, videoio};
 
 use qqcode::checks::Checks;
 use qqcode::crc::Checksum;
 use qqcode::digest::{self, Digests};
 use qqcode::packet::Origin;
-use qqcode::scan::{Found, Scanner};
+use qqcode::scan::{Found, Outline, Scanner};
 use qqcode::{Kind, Outcome, Pipeline, Survey};
 
 use preview::Preview;
@@ -67,6 +67,24 @@ struct Cli {
     /// marked, for pointing the camera; q quits
     #[arg(long)]
     preview: bool,
+
+    /// Directory to keep a record of the run in, for finding out afterwards why the reading got better or
+    /// worse: every minute a line in DIR/watch.log that says how many frames of the camera showed the
+    /// page, how many of those were read, how many tiles in a hundred were put right in them and where
+    /// the corners of the matrix were, and two frames as the camera took them, as pictures of some 2 MB
+    #[arg(long, value_name = "DIR")]
+    watch: Option<PathBuf>,
+
+    /// Let the camera rest after every MINUTES of taking frames. One that gets warm over the hours of a
+    /// long file takes frames that are less sharp, and is read worse and worse until it has cooled down.
+    /// It is switched off while it rests, and what the page shows meanwhile is missed, which the rounds
+    /// of the page after the first bring back [default: no rest]
+    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=1440))]
+    rest_every: Option<u32>,
+
+    /// How many minutes the camera rests each time, with --rest-every
+    #[arg(long, default_value_t = 5, requires = "rest_every", value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=1440))]
+    rest_for: u32,
 
     /// How many frames are searched for codes at a time [default: one for each processor but one]
     #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u64).range(1..=256))]
@@ -118,9 +136,17 @@ fn main() -> Result<()> {
     };
     let sections = checks.as_ref().map(Checks::sections);
     let sha256 = checks.as_ref().map(|checks| checks.sha256.clone());
-    let mut capture = open(&cli.input, cli.camera_size, cli.camera_rate)?;
+    let mut watch = match &cli.watch {
+        Some(dir) => Some(
+            Watch::open(dir, Instant::now())
+                .with_context(|| format!("can't keep a record of the run in {}", dir.display()))?,
+        ),
+        None => None,
+    };
     // a camera goes on whatever becomes of its frames, a file can wait
     let live = cli.input.parse::<i32>().is_ok();
+    let rest = rest_of(&cli, live)?.map(Arc::new);
+    let mut capture = open(&cli.input, cli.camera_size, cli.camera_rate)?;
     let mut log = Log {
         preview: if cli.preview { Some(Preview::open()?) } else { None },
         held: Vec::new(),
@@ -132,14 +158,15 @@ fn main() -> Result<()> {
     let dropped = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let camera = {
-        let (buffer, dropped, stop) = (buffer.clone(), dropped.clone(), stop.clone());
-        thread::spawn(move || capture_frames(&mut capture, &buffer, live, &dropped, &stop))
+        let (buffer, dropped, stop, rest) = (buffer.clone(), dropped.clone(), stop.clone(), rest.clone());
+        thread::spawn(move || capture_frames(&mut capture, &buffer, live, &dropped, &stop, rest.as_deref()))
     };
     let threads = cli.threads.map_or_else(
         || thread::available_parallelism().map_or(1, |count| count.get().saturating_sub(1).max(1)),
         |count| count as usize,
     );
-    let found = search(&buffer, threads, cli.preview);
+    // the frames come along with what was found in them where they are shown or kept
+    let found = search(&buffer, threads, cli.preview || watch.is_some());
 
     // A file goes into the memory until it is whole, or with -o to its place as it arrives, where what a
     // run before this one left of it is gone on with.
@@ -162,7 +189,65 @@ fn main() -> Result<()> {
     let (mut pace, mut steady) = (Pace::default(), Steady::default());
     // what was found in frames that came back before an earlier one
     let mut early: BTreeMap<u64, (Option<Mat>, Vec<Found>)> = BTreeMap::new();
-    'frames: for (number, frame, codes) in found {
+    // whether the camera is known to rest, and the frame that it took last, which the preview shows
+    // meanwhile
+    let (mut resting, mut last) = (false, None::<Mat>);
+    'frames: loop {
+        let (number, frame, codes) = match found.recv_timeout(IDLE) {
+            Ok(searched) => searched,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // no frame for a while: a camera that rests has none
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let Some(until) = rest.as_ref().and_then(|rest| rest.until()) else {
+                    continue;
+                };
+                let now = Instant::now();
+                if !resting {
+                    resting = true;
+                    log.tell(format!(
+                        "frame {frames}: the camera rests for {}",
+                        span(until - now)
+                    ));
+                    if let Some(kept) = &mut watch
+                        && let Err(error) = kept.line(now, After::Rest)
+                    {
+                        log.say(format!(
+                            "frame {frames}: no more is kept in {}: {error:#}",
+                            kept.dir.display()
+                        ));
+                        watch = None;
+                    }
+                }
+                // the preview goes on, for the time that is left and for the key that ends the run
+                let due = drawn_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+                if let (Some(preview), Some(frame)) = (&mut log.preview, &last)
+                    && due
+                {
+                    let size = frame.size()?;
+                    let facts = format!(
+                        "{}x{} | frame {frames} | the camera rests for another {} | {}",
+                        size.width,
+                        size.height,
+                        span(until.saturating_duration_since(now)),
+                        progress(&pipeline)
+                    );
+                    let remark = log.held.last().map_or("", String::as_str);
+                    preview.draw(frame, &Survey::default(), &facts, remark)?;
+                    drawn_at = Some(Instant::now());
+                }
+                if let Some(preview) = &mut log.preview
+                    && preview.quit_requested()?
+                {
+                    log.say(format!("frame {frames}: stopped by a key"));
+                    break 'frames;
+                }
+                continue;
+            }
+        };
+        if resting {
+            resting = false;
+            log.tell(format!("frame {number}: the camera is back"));
+        }
         early.insert(number, (frame, codes.with_context(|| format!("frame {number}"))?));
         while let Some((frame, codes)) = early.remove(&(frames + 1)) {
             frames += 1;
@@ -244,6 +329,16 @@ fn main() -> Result<()> {
             frame_at = now;
             pace.take(now, pipeline.received().unwrap_or(0));
             steady.take(pipeline.last_survey(), now);
+            if let Some(kept) = &mut watch
+                && let Err(error) = kept.take(now, outcome, pipeline.last_survey(), frame.as_ref())
+            {
+                // the record of a run is not what the run is for
+                log.say(format!(
+                    "frame {frames}: no more is kept in {}: {error:#}",
+                    kept.dir.display()
+                ));
+                watch = None;
+            }
             // The terminal takes its time over a picture: a dozen of them a second are enough to point by.
             // The time is counted from where the picture before was done, which leaves the frames theirs
             // on a terminal that is slower than that.
@@ -272,10 +367,17 @@ fn main() -> Result<()> {
             if done {
                 break 'frames;
             }
+            if frame.is_some() {
+                last = frame;
+            }
         }
     }
     // what there is of a file on disk stays there, with the list of it, for the run that goes on with it
     pipeline.save()?;
+    if let Some(mut watch) = watch.take() {
+        // the minute that the run ended in
+        watch.line(Instant::now(), After::End)?;
+    }
     // nothing more is wanted of the camera or of the frames that wait
     stop.store(true, Ordering::Relaxed);
     buffer.close();
@@ -519,12 +621,117 @@ trait Frames {
     /// The next frame, or `None` where there is none: a file has ended there, and a camera has missed a
     /// frame, which says nothing of the ones after it.
     fn next_frame(&mut self) -> Result<Option<Mat>>;
+
+    /// Switches a camera off, which is what lets it cool down: one that is merely not asked for frames
+    /// goes on taking them.
+    fn rest(&mut self) -> Result<()>;
+
+    /// Switches a camera on again after its rest, as it was before.
+    fn wake(&mut self) -> Result<()>;
 }
 
-impl Frames for videoio::VideoCapture {
+/// What a camera is asked for when it is opened, and again after every rest.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    camera: i32,
+    size: Option<Size>,
+    rate: Option<u32>,
+}
+
+/// Where the frames of a run come from: a camera, or a file in place of one.
+#[derive(Debug)]
+struct Source {
+    capture: videoio::VideoCapture,
+    /// What a camera was asked for, which a file was not
+    asked: Option<Asked>,
+}
+
+/// How many times more a camera is asked to come back after a rest if it does not at once, and how long
+/// it is left alone after each of them.
+const WAKE_TRIES: u32 = 10;
+const WAKE_PAUSE: Duration = Duration::from_secs(1);
+
+impl Frames for Source {
     fn next_frame(&mut self) -> Result<Option<Mat>> {
         let mut frame = Mat::default();
-        Ok((self.read(&mut frame)? && !frame.empty()).then_some(frame))
+        Ok((self.capture.read(&mut frame)? && !frame.empty()).then_some(frame))
+    }
+
+    fn rest(&mut self) -> Result<()> {
+        Ok(self.capture.release()?)
+    }
+
+    fn wake(&mut self) -> Result<()> {
+        let asked = self.asked.context("a file has no camera to switch on")?;
+        let mut tries = 0;
+        loop {
+            match camera(asked) {
+                Ok((capture, _)) => {
+                    self.capture = capture;
+                    return Ok(());
+                }
+                // what has arrived of a file over hours is not given up for a camera that takes a moment
+                Err(_) if tries < WAKE_TRIES => {
+                    tries += 1;
+                    thread::sleep(WAKE_PAUSE);
+                }
+                Err(error) => return Err(error.context("the camera did not come back after its rest")),
+            }
+        }
+    }
+}
+
+/// How long the taking in of the frames waits for one before it looks at what else there is to do.
+const IDLE: Duration = Duration::from_millis(200);
+
+/// How long a camera that rests sleeps before it looks whether the run has been stopped.
+const REST_STEP: Duration = Duration::from_millis(100);
+
+/// When a camera rests: for `lasts`, each time it has taken frames for `every`.
+struct Rest {
+    every: Duration,
+    lasts: Duration,
+    /// Until when the camera rests, while it does: whoever waits for its frames goes by this
+    until: Mutex<Option<Instant>>,
+}
+
+impl Rest {
+    fn new(every: Duration, lasts: Duration) -> Self {
+        Self {
+            every,
+            lasts,
+            until: Mutex::default(),
+        }
+    }
+
+    /// Until when the camera rests, or `None` while it takes frames.
+    fn until(&self) -> Option<Instant> {
+        *self.until.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, until: Option<Instant>) {
+        *self.until.lock().unwrap_or_else(PoisonError::into_inner) = until;
+    }
+}
+
+/// When the camera is to rest, going by the options: never unless `--rest-every` says so, which is for a
+/// camera and not for a file.
+fn rest_of(cli: &Cli, live: bool) -> Result<Option<Rest>> {
+    let Some(every) = cli.rest_every else {
+        return Ok(None);
+    };
+    ensure!(live, "--rest-every is for a camera, which {} is not", cli.input);
+    let minutes = |minutes: u32| Duration::from_secs(60 * u64::from(minutes));
+    Ok(Some(Rest::new(minutes(every), minutes(cli.rest_for))))
+}
+
+/// `5 minutes`, `4 min 12 s`, `48 s`.
+fn span(time: Duration) -> String {
+    let seconds = time.as_secs_f64().round() as u64;
+    match (seconds / 60, seconds % 60) {
+        (0, seconds) => format!("{seconds} s"),
+        (minutes, 0) => count(minutes as usize, "minute"),
+        (minutes, seconds) => format!("{minutes} min {seconds} s"),
     }
 }
 
@@ -549,16 +756,43 @@ impl Drop for Ending<'_> {
 /// A file ends where it has no frame. A camera that has none has missed one, or one came through the cable
 /// damaged, and is asked for the next: only [`CAMERA_MISSES`] of them in a row are the end of it, and what
 /// has arrived of a file is not lost to one of them.
+///
+/// A camera that is to `rest` is switched off each time it has taken frames for as long as that says, and
+/// on again when it has rested, unless the run is stopped meanwhile.
 fn capture_frames(
     source: &mut impl Frames,
     buffer: &Buffer,
     live: bool,
     dropped: &AtomicU64,
     stop: &AtomicBool,
+    rest: Option<&Rest>,
 ) -> Result<u64> {
     let _ending = Ending(buffer);
     let (mut taken, mut missed) = (0, 0);
+    let mut awake = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if let Some(rest) = rest
+            && awake.elapsed() >= rest.every
+        {
+            source.rest()?;
+            let until = Instant::now() + rest.lasts;
+            rest.set(Some(until));
+            while !stop.load(Ordering::Relaxed) {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                thread::sleep(left.min(REST_STEP));
+            }
+            if stop.load(Ordering::Relaxed) {
+                rest.set(None);
+                break;
+            }
+            let woken = source.wake();
+            rest.set(None);
+            woken?;
+            (awake, missed) = (Instant::now(), 0);
+        }
         let Some(frame) = source.next_frame()? else {
             missed += 1;
             if !live || missed == CAMERA_MISSES {
@@ -742,6 +976,204 @@ impl Steady {
     }
 }
 
+/// How long the reading goes on between two lines of [`Watch`].
+const WATCH_EVERY: Duration = Duration::from_secs(60);
+
+/// How many frames in a row are kept as pictures after each line. A camera that takes two frames to one of
+/// the page takes every other one while the page changes: of two in a row, one shows the page at rest.
+const WATCH_PICTURES: u32 = 2;
+
+/// What a stretch of the run was like.
+#[derive(Default)]
+struct Stretch {
+    frames: u64,
+    /// The frames in which the matrix was made out, and those of them in which it was read
+    sighted: u64,
+    read: u64,
+    /// The packets that told something new
+    new: u64,
+    /// The shares of the tiles that were put right in the frames that were read, summed up, and the
+    /// largest of them
+    wrong: f64,
+    worst: f32,
+    /// The pixels to a tile, summed up over the frames in which the matrix was read, and over those in
+    /// which it was not: of a matrix that is not read, they are a guess from its finder patterns
+    size: f64,
+    guessed: f64,
+    /// Where the matrix was in the last frame in which it was read, or in which it was made out if it
+    /// was read in none, and which of the two it is
+    outline: Option<(bool, Outline)>,
+}
+
+impl Stretch {
+    fn take(&mut self, outcome: Outcome, survey: &Survey) {
+        self.frames += 1;
+        self.new += u64::from(outcome == Outcome::Packet { new: true });
+        let Some(code) = survey.leading() else {
+            return;
+        };
+        self.sighted += 1;
+        let read = code.kind != Kind::Unread;
+        if read {
+            self.read += 1;
+            self.size += f64::from(code.module_size);
+            self.wrong += f64::from(code.wrong);
+            self.worst = self.worst.max(code.wrong);
+        } else {
+            self.guessed += f64::from(code.module_size);
+        }
+        // the corners of a matrix that is read are in its own order, which those of one that is not
+        // need not be
+        if read || !self.outline.is_some_and(|(read, _)| read) {
+            self.outline = Some((read, code.outline));
+        }
+    }
+
+    /// `1800 frames, 1794 with the page, 902 read, 897 new | 9.4 % put right, 13.1 % at most | 8.7 px a tile
+    /// | corners (33,235) (1210,188) (1244,852) (35,873)`
+    fn say(&self) -> String {
+        let mut parts = vec![format!(
+            "{}, {} with the page, {} read, {} new",
+            count(self.frames as usize, "frame"),
+            self.sighted,
+            self.read,
+            self.new
+        )];
+        if self.read > 0 {
+            parts.push(format!(
+                "{:.1} % put right, {:.1} % at most",
+                100.0 * self.wrong / self.read as f64,
+                100.0 * self.worst
+            ));
+        }
+        if let Some((_, outline)) = self.outline {
+            let size = match self.read {
+                0 => self.guessed / self.sighted as f64,
+                read => self.size / read as f64,
+            };
+            parts.push(format!("{size:.1} px a tile"));
+            let corners = outline.map(|corner| format!("({:.0},{:.0})", corner.x, corner.y));
+            parts.push(format!("corners {}", corners.join(" ")));
+        }
+        parts.join(" | ")
+    }
+}
+
+/// The date and the time of day, in UTC, at a number of seconds after 1970 began: `2026-11-29` and
+/// `14:45:08`.
+fn clock(seconds: u64) -> (String, String) {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // counted in years that begin with March, of which the day that a leap year adds is the last, and in
+    // the 400 years after which the calendar comes round
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (month, year) = if month < 10 {
+        (month + 3, 400 * era + year)
+    } else {
+        (month - 9, 400 * era + year + 1)
+    };
+    (
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{:02}:{:02}:{:02}", rest / 3600, rest / 60 % 60, rest % 60),
+    )
+}
+
+/// What comes after a line of [`Watch`]: the frames that are kept as pictures, a rest of the camera, or
+/// nothing more of the run.
+#[derive(Clone, Copy)]
+enum After {
+    Pictures,
+    Rest,
+    End,
+}
+
+/// What `--watch` keeps of a run, for finding out afterwards why the reading got better or worse over the
+/// hours: a line every minute that says how the minute went, and frames of the camera as pictures, which
+/// show what the lines can't: whether the page got darker or less sharp, or moved.
+struct Watch {
+    dir: PathBuf,
+    lines: File,
+    /// When the stretch at hand began, and what there was in it
+    since: Instant,
+    stretch: Stretch,
+    /// How many of the frames that follow are still to be kept as pictures, and the name they go by
+    pictures: u32,
+    name: String,
+}
+
+impl Watch {
+    /// Begins or goes on with the record in `dir`, which is made if it is not there. The lines of a run
+    /// follow those of the runs before it.
+    fn open(dir: &Path, now: Instant) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let lines = File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("watch.log"))?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            lines,
+            since: now,
+            stretch: Stretch::default(),
+            pictures: 0,
+            name: String::new(),
+        })
+    }
+
+    /// Takes what became of a frame, and the frame itself, which is kept if it follows a line.
+    fn take(&mut self, now: Instant, outcome: Outcome, survey: &Survey, frame: Option<&Mat>) -> Result<()> {
+        if let Some(frame) = frame
+            && self.pictures > 0
+        {
+            let number = WATCH_PICTURES - self.pictures + 1;
+            self.pictures -= 1;
+            let path = self.dir.join(format!("{}-{number}.png", self.name));
+            let written = imgcodecs::imwrite_def(&path, frame)?;
+            ensure!(written, "can't write {}", path.display());
+        }
+        // a stretch begins with its first frame: the time before it is not of it, which a camera may have
+        // rested for
+        if self.stretch.frames == 0 {
+            self.since = now;
+        }
+        self.stretch.take(outcome, survey);
+        if now.duration_since(self.since) >= WATCH_EVERY {
+            self.line(now, After::Pictures)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the line of the stretch at hand, if there was a frame in it, with what comes `after` it, and
+    /// begins the next stretch.
+    fn line(&mut self, now: Instant, after: After) -> Result<()> {
+        let stretch = std::mem::take(&mut self.stretch);
+        self.since = now;
+        if stretch.frames == 0 {
+            return Ok(());
+        }
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let (date, time) = clock(seconds);
+        let after = match after {
+            After::Pictures => {
+                self.name = format!("{}-{}", date.replace('-', ""), time.replace(':', ""));
+                self.pictures = WATCH_PICTURES;
+                let names = (1..=WATCH_PICTURES).map(|number| format!("{}-{number}.png", self.name));
+                format!("the frames after it: {}", names.collect::<Vec<_>>().join(", "))
+            }
+            After::Rest => "the camera rests".to_owned(),
+            After::End => "the run ends".to_owned(),
+        };
+        writeln!(self.lines, "{date} {time} UTC | {} | {after}", stretch.say())?;
+        Ok(())
+    }
+}
+
 /// Where the remarks about the run go: to stderr, at once or, while the preview has the terminal, when it
 /// has given it back.
 struct Log {
@@ -792,8 +1224,8 @@ impl Drop for Log {
 /// Opens a camera for a plain number, a file or image sequence for anything else. A camera is asked for
 /// frames of `camera_size`, or of [`CAMERA_SIZE`], and for `camera_rate` of them a second, or for
 /// [`CAMERA_RATE`], and says on stderr what frames it gives.
-fn open(input: &str, camera_size: Option<Size>, camera_rate: Option<u32>) -> Result<videoio::VideoCapture> {
-    let Ok(camera) = input.parse::<i32>() else {
+fn open(input: &str, camera_size: Option<Size>, camera_rate: Option<u32>) -> Result<Source> {
+    let Ok(number) = input.parse::<i32>() else {
         ensure!(
             camera_size.is_none(),
             "--camera-size is for a camera, which {input} is not"
@@ -804,15 +1236,15 @@ fn open(input: &str, camera_size: Option<Size>, camera_rate: Option<u32>) -> Res
         );
         let capture = videoio::VideoCapture::from_file(input, videoio::CAP_ANY)?;
         ensure!(capture.is_opened()?, "can't open {input}");
-        return Ok(capture);
+        return Ok(Source { capture, asked: None });
     };
-    let mut capture = videoio::VideoCapture::new(camera, videoio::CAP_ANY)?;
-    ensure!(capture.is_opened()?, "can't open camera {camera}");
-    let size = request_size(
-        &mut capture,
-        camera_size.unwrap_or(CAMERA_SIZE),
-        camera_rate.map_or(CAMERA_RATE, f64::from),
-    )?;
+    let asked = Asked {
+        camera: number,
+        size: camera_size,
+        rate: camera_rate,
+    };
+    let (capture, size) = camera(asked)?;
+    let camera = number;
     let rate = capture.property(videoio::CAP_PROP_FPS)?;
     let pace = if rate > 0.0 {
         format!(", {rate:.0} a second")
@@ -829,7 +1261,23 @@ fn open(input: &str, camera_size: Option<Size>, camera_rate: Option<u32>) -> Res
     if let Some(note) = camera_rate.and_then(|wanted| other_rate(wanted, rate)) {
         eprintln!("{note}");
     }
-    Ok(capture)
+    Ok(Source {
+        capture,
+        asked: Some(asked),
+    })
+}
+
+/// Opens a camera and asks it for what it is `asked` for: frames of that size, or of [`CAMERA_SIZE`], and
+/// that many of them a second, or [`CAMERA_RATE`]. Returns it with the size of the frames it gives.
+fn camera(asked: Asked) -> Result<(videoio::VideoCapture, Size)> {
+    let mut capture = videoio::VideoCapture::new(asked.camera, videoio::CAP_ANY)?;
+    ensure!(capture.is_opened()?, "can't open camera {}", asked.camera);
+    let size = request_size(
+        &mut capture,
+        asked.size.unwrap_or(CAMERA_SIZE),
+        asked.rate.map_or(CAMERA_RATE, f64::from),
+    )?;
+    Ok((capture, size))
 }
 
 /// What is to be said of a camera that was asked for `wanted` frames a second and gives `given`, if those
@@ -1195,10 +1643,14 @@ mod tests {
     }
 
     /// A camera or file that has the frames of a list, `Ok(false)` being one that it has not, and none
-    /// after the last. It counts how often it is asked.
+    /// after the last. It counts how often it is asked, and how often it is switched off and on.
     struct Listed {
         frames: VecDeque<Result<bool>>,
         asked: u32,
+        rests: u32,
+        wakes: u32,
+        /// Whether it is on: it is asked for no frame while it is not
+        on: bool,
     }
 
     impl Listed {
@@ -1206,18 +1658,137 @@ mod tests {
             Self {
                 frames: frames.into_iter().collect(),
                 asked: 0,
+                rests: 0,
+                wakes: 0,
+                on: true,
             }
         }
     }
 
     impl Frames for Listed {
         fn next_frame(&mut self) -> Result<Option<Mat>> {
+            assert!(self.on, "a camera that rests is asked for a frame");
             self.asked += 1;
             Ok(match self.frames.pop_front().transpose()? {
                 Some(true) => Some(Mat::new_rows_cols_with_default(1, 1, CV_8UC1, Scalar::all(0.0))?),
                 _ => None,
             })
         }
+
+        fn rest(&mut self) -> Result<()> {
+            assert!(self.on, "a camera that rests is switched off again");
+            (self.rests, self.on) = (self.rests + 1, false);
+            Ok(())
+        }
+
+        fn wake(&mut self) -> Result<()> {
+            assert!(!self.on, "a camera that is on is switched on");
+            (self.wakes, self.on) = (self.wakes + 1, true);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn camera_rests_when_it_has_taken_frames_for_long_enough() -> Result<()> {
+        let (dropped, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+        let listed = || Listed::new([Ok(true), Ok(true), Ok(true)]);
+        // one that is not to rest for an hour takes its frames without a rest
+        let (mut camera, buffer) = (listed(), Buffer::new(8));
+        let rest = Rest::new(Duration::from_secs(3600), Duration::from_millis(1));
+        assert_eq!(
+            capture_frames(&mut camera, &buffer, false, &dropped, &stop, Some(&rest))?,
+            3
+        );
+        assert_eq!((camera.asked, camera.rests, camera.wakes), (4, 0, 0));
+        // one that is to rest at once does before each frame it is asked for, is on again for every one
+        // of them, and loses none
+        let (mut camera, buffer) = (listed(), Buffer::new(8));
+        let rest = Rest::new(Duration::ZERO, Duration::from_millis(1));
+        assert_eq!(
+            capture_frames(&mut camera, &buffer, false, &dropped, &stop, Some(&rest))?,
+            3
+        );
+        assert_eq!((camera.asked, camera.rests, camera.wakes), (4, 4, 4));
+        assert_eq!((buffer.waiting(), rest.until()), (3, None));
+        Ok(())
+    }
+
+    #[test]
+    fn camera_that_rests_is_not_waited_for_when_the_run_is_stopped() -> Result<()> {
+        let (dropped, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+        let (mut camera, buffer) = (Listed::new([Ok(true)]), Buffer::new(8));
+        // a rest of an hour, which begins at once
+        let rest = Rest::new(Duration::ZERO, Duration::from_secs(3600));
+        let begun = Instant::now();
+        let taken = thread::scope(|scope| {
+            let taking =
+                scope.spawn(|| capture_frames(&mut camera, &buffer, true, &dropped, &stop, Some(&rest)));
+            // whoever waits for the frames is told until when there are none
+            let patience = Instant::now() + Duration::from_secs(10);
+            while rest.until().is_none() && Instant::now() < patience {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let until = rest.until().expect("a camera that rests");
+            assert!(until > begun + Duration::from_secs(3590));
+            stop.store(true, Ordering::Relaxed);
+            taking.join().expect("the taking of the frames")
+        })?;
+        // it was not switched on again, nor asked for a frame, and the buffer is ended
+        assert_eq!(taken, 0);
+        assert_eq!((camera.asked, camera.rests, camera.wakes), (0, 1, 0));
+        assert!(begun.elapsed() < Duration::from_secs(60));
+        assert_eq!((rest.until(), buffer.state().closed), (None, true));
+        Ok(())
+    }
+
+    #[test]
+    fn rest_is_for_a_camera_and_in_minutes() {
+        let parse = |arguments: &[&str]| {
+            let mut command = vec!["qqcode"];
+            command.extend(arguments);
+            Cli::try_parse_from(command)
+        };
+        let cli = parse(&[]).unwrap();
+        assert_eq!((cli.rest_every, cli.rest_for), (None, 5));
+        assert!(rest_of(&cli, true).unwrap().is_none());
+        // five minutes of rest unless it is told how many
+        let cli = parse(&["--rest-every", "30"]).unwrap();
+        let rest = rest_of(&cli, true).unwrap().expect("a rest");
+        assert_eq!(
+            (rest.every, rest.lasts, rest.until()),
+            (Duration::from_secs(1800), Duration::from_secs(300), None)
+        );
+        let cli = parse(&["--rest-every", "12", "--rest-for", "3"]).unwrap();
+        let rest = rest_of(&cli, true).unwrap().expect("a rest");
+        assert_eq!(
+            (rest.every, rest.lasts),
+            (Duration::from_secs(720), Duration::from_secs(180))
+        );
+        // a file has no camera to rest
+        let cli = parse(&["show.mp4", "--rest-every", "30"]).unwrap();
+        let error = rest_of(&cli, false).err().expect("an error").to_string();
+        assert_eq!(error, "--rest-every is for a camera, which show.mp4 is not");
+        // how long it rests says nothing without how often
+        assert!(parse(&["--rest-for", "3"]).is_err());
+        for wrong in [
+            &["--rest-every", "0"][..],
+            &["--rest-every", "1441"],
+            &["--rest-every", "half an hour"],
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
+        assert!(parse(&["--rest-every", "30", "--rest-for", "0"]).is_err());
+    }
+
+    #[test]
+    fn spans_of_time_are_said_in_minutes_and_seconds() {
+        let said = |seconds: f64| span(Duration::from_secs_f64(seconds));
+        assert_eq!(said(300.0), "5 minutes");
+        assert_eq!(said(60.0), "1 minute");
+        assert_eq!(said(252.0), "4 min 12 s");
+        assert_eq!(said(48.2), "48 s");
+        assert_eq!(said(59.6), "1 minute");
+        assert_eq!(said(0.0), "0 s");
     }
 
     #[test]
@@ -1226,12 +1797,18 @@ mod tests {
         let (dropped, stop) = (AtomicU64::new(0), AtomicBool::new(false));
         // a camera goes on after the two frames that it has not, until it has none time after time
         let (mut camera, buffer) = (listed(), Buffer::new(8));
-        assert_eq!(capture_frames(&mut camera, &buffer, true, &dropped, &stop)?, 2);
+        assert_eq!(
+            capture_frames(&mut camera, &buffer, true, &dropped, &stop, None)?,
+            2
+        );
         assert_eq!(camera.asked, 4 + CAMERA_MISSES);
         assert_eq!((buffer.waiting(), buffer.state().closed), (2, true));
         // a file is asked no more where it has none
         let (mut file, buffer) = (listed(), Buffer::new(8));
-        assert_eq!(capture_frames(&mut file, &buffer, false, &dropped, &stop)?, 1);
+        assert_eq!(
+            capture_frames(&mut file, &buffer, false, &dropped, &stop, None)?,
+            1
+        );
         assert_eq!(file.asked, 2);
         assert_eq!((buffer.waiting(), buffer.state().closed), (1, true));
         Ok(())
@@ -1241,7 +1818,7 @@ mod tests {
     fn error_of_the_camera_ends_the_buffer() {
         let mut camera = Listed::new([Ok(true), Err(anyhow!("unplugged")), Ok(true)]);
         let (buffer, dropped, stop) = (Buffer::new(8), AtomicU64::new(0), AtomicBool::new(false));
-        let error = capture_frames(&mut camera, &buffer, true, &dropped, &stop).unwrap_err();
+        let error = capture_frames(&mut camera, &buffer, true, &dropped, &stop, None).unwrap_err();
         assert_eq!((error.to_string().as_str(), camera.asked), ("unplugged", 2));
         // or the threads that search the frames would wait for more of them without end; the frame
         // before the error is theirs still
@@ -1484,6 +2061,180 @@ mod tests {
         steady.take(&other, at(700));
         assert_eq!(steady.show(&other, at(700)), &other);
         assert_eq!(steady.show(&unread, at(750)), &other);
+    }
+
+    #[test]
+    fn clock_is_the_date_and_the_time_of_day() {
+        let said = |seconds| {
+            let (date, time) = clock(seconds);
+            format!("{date} {time}")
+        };
+        assert_eq!(said(0), "1970-01-01 00:00:00");
+        assert_eq!(said(1_795_963_508), "2026-11-29 14:45:08");
+        // the day that a leap year adds, and the year that is none though it is divided by four
+        assert_eq!(said(951_782_400), "2000-02-29 00:00:00");
+        assert_eq!(said(951_868_800), "2000-03-01 00:00:00");
+        assert_eq!(said(4_107_542_399), "2100-02-28 23:59:59");
+        assert_eq!(said(4_107_542_400), "2100-03-01 00:00:00");
+    }
+
+    /// A frame with a matrix in it, read or not, as the pipeline says what it made out.
+    fn sighted(kind: Kind, wrong: f32, left: f32) -> Survey {
+        // what is not read is taken for a matrix of more tiles, going by its finder patterns
+        let (modules, module_size) = match kind {
+            Kind::Unread => (152, 8.0),
+            _ => (144, 8.7),
+        };
+        let corner = |x: f32, y: f32| opencv::core::Point2f::new(x, y);
+        Survey {
+            codes: vec![qqcode::Sighting {
+                outline: [
+                    corner(left, 235.4),
+                    corner(1210.0, 188.0),
+                    corner(1244.0, 852.0),
+                    corner(35.0, 873.0),
+                ],
+                kind,
+                modules,
+                module_size,
+                wrong,
+            }],
+        }
+    }
+
+    #[test]
+    fn stretch_says_how_the_frames_were_read() {
+        let mut stretch = Stretch::default();
+        assert_eq!(stretch.say(), "0 frames, 0 with the page, 0 read, 0 new");
+        // nothing in view, then a matrix that is not read: where it is, and nothing of what was put right
+        stretch.take(Outcome::NoCode, &Survey::default());
+        stretch.take(Outcome::Unread, &sighted(Kind::Unread, 0.0, 20.0));
+        assert_eq!(
+            stretch.say(),
+            "2 frames, 1 with the page, 0 read, 0 new | 8.0 px a tile | corners (20,235) (1210,188) (1244,852) \
+             (35,873)"
+        );
+        // read twice, the second time for nothing new, and not read after that: the corners are those of
+        // the frame that was read last, and the pixels to a tile those of the frames that were read
+        stretch.take(Outcome::Packet { new: true }, &sighted(Kind::Piece, 0.08, 33.0));
+        stretch.take(Outcome::Packet { new: false }, &sighted(Kind::Piece, 0.13, 34.0));
+        stretch.take(Outcome::Unread, &sighted(Kind::Unread, 0.0, 20.0));
+        assert_eq!(
+            stretch.say(),
+            "5 frames, 4 with the page, 2 read, 1 new | 10.5 % put right, 13.0 % at most | 8.7 px a tile | \
+             corners (34,235) (1210,188) (1244,852) (35,873)"
+        );
+    }
+
+    #[test]
+    fn watch_keeps_a_line_a_minute_and_the_frames_after_it() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("qqcode-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let begin = Instant::now();
+        let at = |seconds: u64| begin + Duration::from_secs(seconds);
+        let frame = Mat::new_rows_cols_with_default(48, 64, CV_8UC3, Scalar::all(240.0))?;
+        let read = sighted(Kind::Piece, 0.08, 33.0);
+        let new = Outcome::Packet { new: true };
+        let lines = || fs::read_to_string(dir.join("watch.log"));
+        let pictures = || -> Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&dir)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".png") {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            Ok(names)
+        };
+
+        // the directory is made, with what leads to it
+        let mut watch = Watch::open(&dir.join("of").join("a run"), begin)?;
+        assert!(dir.join("of").join("a run").join("watch.log").exists());
+        watch.line(at(1), After::End)?;
+        let mut watch = Watch::open(&dir, begin)?;
+        // nothing is written before the minute is over, and no frame is kept
+        watch.take(at(0), new, &read, Some(&frame))?;
+        watch.take(at(59), Outcome::NoCode, &Survey::default(), Some(&frame))?;
+        assert_eq!((lines()?.as_str(), pictures()?.len()), ("", 0));
+        // the frame that ends the minute is of it, and the two after it are kept
+        watch.take(at(60), new, &read, Some(&frame))?;
+        let said = lines()?;
+        let (clock, rest) = said.split_once(" UTC | ").expect("a time");
+        assert_eq!(clock.len(), "2026-11-29 14:45:08".len(), "{said}");
+        let name = format!(
+            "{}-{}",
+            &clock[..10].replace('-', ""),
+            &clock[11..].replace(':', "")
+        );
+        assert_eq!(
+            rest,
+            format!(
+                "3 frames, 2 with the page, 2 read, 2 new | 8.0 % put right, 8.0 % at most | 8.7 px a tile | \
+                 corners (33,235) (1210,188) (1244,852) (35,873) | the frames after it: {name}-1.png, \
+                 {name}-2.png\n"
+            )
+        );
+        assert_eq!(pictures()?.len(), 0);
+        // a frame that did not come along is not one of the two
+        watch.take(at(61), new, &read, None)?;
+        watch.take(at(62), new, &read, Some(&frame))?;
+        watch.take(at(63), new, &read, Some(&frame))?;
+        watch.take(at(64), new, &read, Some(&frame))?;
+        assert_eq!(pictures()?, [format!("{name}-1.png"), format!("{name}-2.png")]);
+        let kept = imgcodecs::imread_def(dir.join(format!("{name}-2.png")))?;
+        assert_eq!(kept.size()?, Size::new(64, 48));
+        // the minute that the run ends in has its line, and no frames after it; a stretch without a
+        // frame has none
+        watch.line(at(70), After::End)?;
+        watch.line(at(80), After::End)?;
+        let said = lines()?;
+        let last = said.lines().collect::<Vec<_>>();
+        assert_eq!(last.len(), 2, "{said}");
+        assert!(
+            last[1].ends_with(
+                "| 4 frames, 4 with the page, 4 read, 4 new | 8.0 % put right, 8.0 % at most | 8.7 px a tile | \
+                 corners (33,235) (1210,188) (1244,852) (35,873) | the run ends"
+            ),
+            "{said}"
+        );
+        // the next run goes on below what is there
+        drop(watch);
+        let mut watch = Watch::open(&dir, begin)?;
+        watch.take(at(0), Outcome::NoCode, &Survey::default(), None)?;
+        watch.line(at(5), After::End)?;
+        let said = lines()?;
+        assert_eq!(said.lines().count(), 3, "{said}");
+        assert!(
+            said.ends_with("| 1 frame, 0 with the page, 0 read, 0 new | the run ends\n"),
+            "{said}"
+        );
+        // A camera that rests ends the stretch at hand, and no frame is kept after it. The next stretch
+        // begins with the first frame that the camera takes then: the rest is not of its minute.
+        let mut watch = Watch::open(&dir, begin)?;
+        watch.take(at(100), new, &read, Some(&frame))?;
+        watch.take(at(130), new, &read, Some(&frame))?;
+        watch.line(at(131), After::Rest)?;
+        watch.take(at(431), new, &read, Some(&frame))?;
+        watch.take(at(490), new, &read, Some(&frame))?;
+        let said = lines()?;
+        assert_eq!((said.lines().count(), pictures()?.len()), (4, 2), "{said}");
+        assert!(
+            said.ends_with("| 2 frames, 2 with the page, 2 read, 2 new | 8.0 % put right, 8.0 % at most | 8.7 px a tile | corners (33,235) (1210,188) (1244,852) (35,873) | the camera rests\n"),
+            "{said}"
+        );
+        watch.take(at(491), new, &read, Some(&frame))?;
+        assert_eq!(lines()?.lines().count(), 5);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn watch_is_a_directory_that_is_named() {
+        assert_eq!(Cli::try_parse_from(["qqcode"]).unwrap().watch, None);
+        let cli = Cli::try_parse_from(["qqcode", "--watch", "seen"]).unwrap();
+        assert_eq!(cli.watch, Some(PathBuf::from("seen")));
+        assert!(Cli::try_parse_from(["qqcode", "--watch"]).is_err());
     }
 
     #[test]
