@@ -43,7 +43,8 @@ struct Cli {
     /// File to write instead of the standard output. A file that a web page shows is put together on
     /// disk as it arrives, under the name FILE.part until it is whole, where the standard output gets it
     /// in one piece at the end: a file that is larger than the memory needs this. A run that is stopped
-    /// leaves FILE.part where it is, and the next one with the same FILE goes on with it
+    /// leaves FILE.part where it is, and the next one with the same FILE goes on with it, also if the
+    /// page has been written anew with another matrix meanwhile
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
@@ -256,6 +257,17 @@ fn main() -> Result<()> {
             let outcome = pipeline
                 .take(codes)
                 .map_err(|error| anyhow!("frame {frames}: {error:#}"))?;
+            if let (Some(recut), Some(store)) = (pipeline.take_recut(), &store) {
+                log.say(format!(
+                    "frame {frames}: {} was begun in packets of {} and the page shows packets of {} now: of the \
+                     {} that had arrived, {} are there in packets of that size",
+                    store.part.display(),
+                    count(recut.before, "byte"),
+                    count(recut.symbol, "byte"),
+                    count(recut.had as usize, "byte"),
+                    recut.has
+                ));
+            }
             if let (Some(there), Some(store), Some(file)) = (pipeline.take_resumed(), &store, pipeline.file())
             {
                 log.say(format!(

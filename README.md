@@ -57,6 +57,12 @@ qqcode 'frame_%04d.png' > sample.bin                     # or pictures of it
 - With `-o sample.bin` the file is put together on disk as it arrives, in `sample.bin.part`, which a file
   that is larger than the memory needs. A run that is stopped leaves that where it is, and the same command
   goes on with it.
+- The page may be written anew meanwhile with another `--scale`, `--shape` or `--code`, for a matrix
+  that the camera reads better: the run that comes to it goes on with what there is of the file, and says
+  how much of it that is. A frame of another matrix holds other bytes of the file, so only those of its
+  frames count as there whose bytes had all arrived, and the sums of the frames before are dropped: of a
+  file that was a tenth there, some tenth less. So it is when the page changes while it is read. This is
+  for a file that is put together on disk; one that is kept in memory begins anew.
 - `--check sample.bin.checksums.txt` holds the file against the checksums that `qqcode-show` writes next to
   its page, megabyte by megabyte.
 - `--preview` shows what the camera sees, for pointing it, with the pixels that a tile gets and how fast

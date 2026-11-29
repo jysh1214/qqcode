@@ -359,7 +359,7 @@ fn file_on_disk_is_gone_on_with_by_the_next_run() -> Result<()> {
 }
 
 #[test]
-fn what_a_run_left_of_something_else_is_not_thrown_away() -> Result<()> {
+fn what_a_run_left_of_another_file_is_not_thrown_away() -> Result<()> {
     let file = bytes(40_000, 42);
     let origin = Origin::of(&file);
     let dir = scratch("left");
@@ -370,16 +370,6 @@ fn what_a_run_left_of_something_else_is_not_thrown_away() -> Result<()> {
     );
     let run = || Pipeline::storing(&part, &sums).resuming(&index);
     let packet = |frame: u64| found(page_frame(&file, Some(frame)));
-    // the page with a larger matrix: packets of 10077 bytes, of which the file is four
-    let encoder = Encoder::new(&file, origin.checksum, 10_077);
-    let larger = |sequence: u32| {
-        found(Frame::Packet {
-            origin,
-            block: 0,
-            sequence,
-            bytes: encoder.packet(0, sequence),
-        })
-    };
     let mut pipeline = run();
     for frame in 0..5 {
         pipeline.take(packet(frame))?;
@@ -388,18 +378,7 @@ fn what_a_run_left_of_something_else_is_not_thrown_away() -> Result<()> {
     drop(pipeline);
     let left = (fs::read(&part)?, fs::read(&index)?);
 
-    // The same file in packets of another size: what there is of it is of no use for them, and took
-    // too long to read for the page to do away with it.
-    let mut pipeline = run();
-    let error = pipeline.take(larger(0)).unwrap_err().to_string();
-    let told = format!(
-        "{} has what arrived of this file in packets of 5265 bytes, and the page shows packets of 10077 bytes \
-         now. The file is gone on with by the matrix that it was begun with; for another one, {0} is to be \
-         removed first, and the file begins anew",
-        part.display()
-    );
-    assert_eq!(error, told);
-    // another file
+    // Another file: what there is of the first took too long to read for the page to do away with it.
     let other = bytes(30_000, 43);
     let mut pipeline = run();
     let error = pipeline
@@ -426,20 +405,8 @@ fn what_a_run_left_of_something_else_is_not_thrown_away() -> Result<()> {
     assert_eq!(pipeline.take(packet(5))?, Outcome::Packet { new: true });
     assert_eq!(pipeline.packets(), Some((6, 8)));
 
-    // What this run has itself is another matter: a page that goes on with another matrix while it is
-    // read begins the file anew, as ever, and the index that was there is not that of the new file.
-    assert_eq!(pipeline.take(larger(0))?, Outcome::Packet { new: true });
-    assert_eq!(pipeline.packets(), Some((1, 4)));
-    assert!(!index.exists());
-    pipeline.save()?;
-    drop(pipeline);
-    let mut pipeline = run();
-    assert_eq!(pipeline.take(larger(1))?, Outcome::Packet { new: true });
-    assert_eq!(
-        (pipeline.take_resumed(), pipeline.packets()),
-        (Some(10_077), Some((2, 4)))
-    );
-    // so does another file that comes on show
+    // What this run has itself is another matter: another file that comes on show while it is read
+    // begins anew, as ever, and the index that was there is not that of the new file.
     assert_eq!(
         pipeline.take(found(page_frame(&other, Some(0))))?,
         Outcome::Packet { new: true }
@@ -452,10 +419,10 @@ fn what_a_run_left_of_something_else_is_not_thrown_away() -> Result<()> {
     fs::write(&index, &left.1)?;
     fs::remove_file(&part)?;
     let mut pipeline = run();
-    assert_eq!(pipeline.take(larger(0))?, Outcome::Packet { new: true });
+    assert_eq!(pipeline.take(packet(0))?, Outcome::Packet { new: true });
     assert_eq!(
         (pipeline.take_resumed(), pipeline.packets()),
-        (None, Some((1, 4)))
+        (None, Some((1, 8)))
     );
     pipeline.save()?;
     drop(pipeline);
@@ -463,13 +430,103 @@ fn what_a_run_left_of_something_else_is_not_thrown_away() -> Result<()> {
     damaged[20] ^= 1;
     fs::write(&index, &damaged)?;
     let mut pipeline = run();
-    let error = format!("{:#}", pipeline.take(larger(1)).unwrap_err());
+    let error = format!("{:#}", pipeline.take(packet(1)).unwrap_err());
     let told = format!(
         "can't read {}: this is no index: its checksum is wrong",
         index.display()
     );
     assert_eq!(error, told);
     assert_eq!(fs::read(&index)?, damaged);
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn file_on_disk_is_gone_on_with_by_a_page_with_another_matrix() -> Result<()> {
+    // eight packets of 5265 bytes, in eight sections of 5000
+    let file = bytes(40_000, 44);
+    let origin = Origin::of(&file);
+    let dir = scratch("recut");
+    let (part, sums, index) = (
+        dir.join("read.part"),
+        dir.join("read.part.sums"),
+        dir.join("read.part.index"),
+    );
+    let checks = Checks::in_sections("notes.bin", &file, 5000);
+    let run = || {
+        Pipeline::storing(&part, &sums)
+            .resuming(&index)
+            .checked(checks.clone())
+    };
+    let packet = |frame: u64| found(page_frame(&file, Some(frame)));
+    // the page with a larger matrix: packets of 10077 bytes, of which the file is four
+    let encoder = Encoder::new(&file, origin.checksum, 10_077);
+    let larger = |sequence: u32| {
+        found(Frame::Packet {
+            origin,
+            block: 0,
+            sequence,
+            bytes: encoder.packet(0, sequence),
+        })
+    };
+    // five packets of the file and a sum
+    let mut pipeline = run();
+    for frame in [0, 1, 2, 3, 4, 8] {
+        assert_eq!(pipeline.take(packet(frame))?, Outcome::Packet { new: true });
+    }
+    assert_eq!((pipeline.packets(), pipeline.take_recut()), (Some((6, 8)), None));
+    pipeline.save()?;
+    drop(pipeline);
+    let left = fs::read(&part)?;
+    assert_eq!(fs::metadata(&sums)?.len(), 5265);
+
+    // The next run comes to the page as it was written anew. Of its four packets the first two have
+    // all their bytes in the five that arrived; the third ends in the sixth, which did not. The sum
+    // is one of packets of the other size, and of no use.
+    let mut pipeline = run();
+    assert_eq!(pipeline.take(larger(0))?, Outcome::Packet { new: false });
+    let recut = pipeline.take_recut().expect("packets of another size");
+    assert_eq!(
+        (recut.before, recut.symbol, recut.had, recut.has),
+        (5265, 10_077, 6 * 5265, 2 * 10_077)
+    );
+    assert_eq!(
+        (pipeline.take_resumed(), pipeline.take_recut()),
+        (Some(2 * 10_077), None)
+    );
+    assert_eq!(
+        (pipeline.packets(), pipeline.received()),
+        (Some((2, 4)), Some(20_154))
+    );
+    // nothing of the file was written anew, and the sum is gone
+    assert_eq!((fs::read(&part)?, fs::metadata(&sums)?.len()), (left, 0));
+    assert_eq!(pipeline.take(larger(1))?, Outcome::Packet { new: false });
+    assert_eq!(pipeline.take(larger(2))?, Outcome::Packet { new: true });
+    // no section has its checksum before the block that it lies in is whole
+    assert_eq!(
+        (pipeline.packets(), pipeline.sound()),
+        (Some((3, 4)), Some((0, 8)))
+    );
+
+    // The page goes back to the matrix it had while it is read. What this run has is gone on with as
+    // well: the first five packets of 5265 bytes are there again. The sixth is not, for all that the
+    // third packet of the larger matrix brought most of it, and is taken as it comes.
+    assert_eq!(pipeline.take(packet(5))?, Outcome::Packet { new: true });
+    let recut = pipeline.take_recut().expect("packets of another size");
+    assert_eq!(
+        (recut.before, recut.symbol, recut.had, recut.has),
+        (10_077, 5265, 3 * 10_077, 5 * 5265)
+    );
+    assert_eq!(pipeline.take_resumed(), Some(5 * 5265));
+    assert_eq!(pipeline.packets(), Some((6, 8)));
+    for frame in [0, 4] {
+        assert_eq!(pipeline.take(packet(frame))?, Outcome::Packet { new: false });
+    }
+    assert_eq!(pipeline.take(packet(6))?, Outcome::Packet { new: true });
+    // and it is whole with the last of them, every section with its checksum
+    assert_eq!(pipeline.take(packet(7))?, Outcome::Complete);
+    assert_eq!((pipeline.take_notes(), pipeline.take_recut()), (vec![], None));
+    assert_eq!(fs::read(&part)?, file);
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -1516,6 +1573,71 @@ fn program_does_not_go_on_with_a_file_that_has_not_the_sha_256_of_its_checksums(
     );
     assert!(!whole.status.success() && !output.exists() && part.exists());
     assert!(!index.exists(), "the index of a file that is whole and wrong");
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn program_goes_on_with_a_file_by_a_page_with_another_matrix() -> Result<()> {
+    // The first run sees three of the four packets that the file is in the matrix of these tests.
+    let file = bytes(20_000, 45);
+    let origin = Origin::of(&file);
+    let dir = scratch("another-matrix");
+    let first = pictures(&dir, &file, &[None, Some(0), Some(1), Some(2)])?;
+    let (output, part) = (dir.join("read.bin"), dir.join("read.bin.part"));
+    let run = |input: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_qqcode"))
+            .arg(input)
+            .arg("-o")
+            .arg(&output)
+            .output()
+    };
+    let stopped = run(&first)?;
+    let said = String::from_utf8_lossy(&stopped.stderr);
+    assert!(
+        said.contains("3 of the 4 packets it takes have arrived; they are kept in"),
+        "{said}"
+    );
+    // The page is written anew for a camera of another shape, 96 by 72 tiles, with smaller packets.
+    // The second run sees all of them, and takes those that it has not: what the first run read is
+    // there in whole packets of the other size, but for the end of it.
+    let classic = Grid::new(tiles::Shape::Classic, 8);
+    let symbol = classic.capacity(CODE) - OVERHEAD;
+    let encoder = Encoder::new(&file, origin.checksum, symbol);
+    let packets = encoder.plan().symbols();
+    let second = dir.join("second");
+    fs::create_dir_all(&second)?;
+    for sequence in 0..packets as u32 {
+        let frame = Frame::Packet {
+            origin,
+            block: 0,
+            sequence,
+            bytes: encoder.packet(0, sequence),
+        };
+        let path = second.join(format!("frame_{sequence:03}.png"));
+        assert!(imgcodecs::imwrite_def(
+            path.to_str().unwrap(),
+            &seen_in(classic, &frame)?
+        )?);
+    }
+    let whole = run(&second.join("frame_%03d.png"))?;
+    let said = String::from_utf8_lossy(&whole.stderr);
+    let there = 3 * 5265 / symbol * symbol;
+    assert!(symbol < 5265 && there > 0 && there < 3 * 5265, "{symbol}");
+    let told = format!(
+        "frame 1: {} was begun in packets of 5265 bytes and the page shows packets of {symbol} bytes now: of the \
+         15795 bytes that had arrived, {there} are there in packets of that size",
+        part.display()
+    );
+    assert!(said.contains(&told), "{said}");
+    let told = format!(
+        "frame 1: going on with {}, which has {there} of the 20000 bytes",
+        part.display()
+    );
+    assert!(said.contains(&told), "{said}");
+    assert!(whole.status.success(), "{said}");
+    assert_eq!(fs::read(&output)?, file);
+    assert!(!part.exists());
     fs::remove_dir_all(&dir)?;
     Ok(())
 }

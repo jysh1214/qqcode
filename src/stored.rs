@@ -22,6 +22,10 @@
 //! and which sums and where they lie. It is written again every few seconds, and a run that finds it goes
 //! on with the file where the run before it stopped ([`Stored::resume`]). Only what was whole is looked
 //! at again then, section by section against the checksums.
+//!
+//! A page that is written anew with another matrix shows the same file in packets of another size. What
+//! there is of the file is gone on with all the same ([`Stored::recut`]): the file on disk is the file
+//! as far as it has arrived, whatever it was cut into, and only the index is made over.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -106,6 +110,102 @@ fn index_of(bytes: &[u8]) -> io::Result<(Kept, u64, Rest<'_>)> {
     }
     let written = rest.u64()?;
     Ok((kept, written, rest))
+}
+
+/// What an index says there is of the blocks of `plan`, of whose sums `written` bytes are in their file.
+fn blocks_of_index(plan: &Plan, written: u64, mut rest: Rest<'_>) -> io::Result<Vec<Progress>> {
+    let mut blocks = Vec::with_capacity(plan.blocks());
+    for block in 0..plan.blocks() {
+        let size = plan.block(block);
+        let done = u8::from_be_bytes(rest.take()?) != 0;
+        let there = (0..size.div_ceil(64))
+            .map(|_| rest.u64())
+            .collect::<io::Result<Vec<_>>>()?;
+        if ones(&there).any(|at| at >= size) {
+            return Err(no_index("it has a symbol beyond the end of a block"));
+        }
+        let sums = (0..rest.u32()?)
+            .map(|_| Ok((rest.u32()?, rest.u64()?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        if sums
+            .iter()
+            .any(|(_, at)| at.checked_add(plan.symbol as u64).is_none_or(|end| end > written))
+        {
+            return Err(no_index("it has a sum beyond the end of the sums"));
+        }
+        blocks.push(Progress {
+            count: ones(&there).count(),
+            there,
+            sums,
+            tried: 0,
+            done: done || size == 0,
+            settled: size == 0,
+            searched: None,
+        });
+    }
+    if !rest.0.is_empty() {
+        return Err(no_index("it goes on after its last block"));
+    }
+    Ok(blocks)
+}
+
+/// An index as it is written: what its files are of, how many bytes of sums there are, and the blocks.
+fn index_bytes(plan: &Plan, checksum: u32, written: u64, blocks: &[Progress]) -> Vec<u8> {
+    let mut bytes = INDEX.to_vec();
+    bytes.extend(plan.length.to_be_bytes());
+    bytes.extend(checksum.to_be_bytes());
+    bytes.extend((plan.symbol as u64).to_be_bytes());
+    bytes.extend(written.to_be_bytes());
+    for progress in blocks {
+        bytes.push(u8::from(progress.done));
+        for word in &progress.there {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.extend((progress.sums.len() as u32).to_be_bytes());
+        for (sequence, at) in &progress.sums {
+            bytes.extend(sequence.to_be_bytes());
+            bytes.extend(at.to_be_bytes());
+        }
+    }
+    bytes.extend(crc::checksum(&bytes).to_be_bytes());
+    bytes
+}
+
+/// Puts an index in the place of the one before it, in one step: whatever cuts this off, the index that
+/// is found afterwards is a whole one, the old or the new.
+fn put_index(index: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut aside = index.as_os_str().to_owned();
+    aside.push(".new");
+    let mut file = File::create(&aside)?;
+    file.write_all(bytes)?;
+    file.sync_data()?;
+    fs::rename(&aside, index)
+}
+
+/// How many symbols count as arrived, as [`Stored::held`] counts them.
+fn held_of(plan: &Plan, blocks: &[Progress]) -> usize {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, progress)| match progress.done {
+            true => plan.block(index),
+            false => (progress.count + progress.sums.len()).min(plan.block(index)),
+        })
+        .sum()
+}
+
+/// What became of the packets of a file that was begun in packets of one size and is gone on with in
+/// packets of another ([`Stored::recut`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recut {
+    /// Bytes to a packet as the file was begun
+    pub before: usize,
+    /// Bytes to a packet as it is gone on with
+    pub symbol: usize,
+    /// How many bytes of the file had arrived, with the sums that had
+    pub had: u64,
+    /// How many of them there are in whole packets of the size that it is gone on with
+    pub has: u64,
 }
 
 /// What there is of one block.
@@ -250,7 +350,7 @@ impl Stored {
     /// to as if it had just become whole.
     pub fn resume(file: &Path, sums: &Path, index: &Path, checks: Option<Arc<Checks>>) -> io::Result<Self> {
         let bytes = fs::read(index)?;
-        let (kept, written, mut rest) = index_of(&bytes)?;
+        let (kept, written, rest) = index_of(&bytes)?;
         if checks
             .as_ref()
             .is_some_and(|checks| checks.origin.length != kept.length)
@@ -261,38 +361,7 @@ impl Stored {
             ));
         }
         let plan = Plan::new(kept.length, kept.symbol);
-        let mut blocks = Vec::with_capacity(plan.blocks());
-        for block in 0..plan.blocks() {
-            let size = plan.block(block);
-            let done = u8::from_be_bytes(rest.take()?) != 0;
-            let there = (0..size.div_ceil(64))
-                .map(|_| rest.u64())
-                .collect::<io::Result<Vec<_>>>()?;
-            if ones(&there).any(|at| at >= size) {
-                return Err(no_index("it has a symbol beyond the end of a block"));
-            }
-            let sums = (0..rest.u32()?)
-                .map(|_| Ok((rest.u32()?, rest.u64()?)))
-                .collect::<io::Result<Vec<_>>>()?;
-            if sums
-                .iter()
-                .any(|(_, at)| at.checked_add(kept.symbol as u64).is_none_or(|end| end > written))
-            {
-                return Err(no_index("it has a sum beyond the end of the sums"));
-            }
-            blocks.push(Progress {
-                count: ones(&there).count(),
-                there,
-                sums,
-                tried: 0,
-                done: done || size == 0,
-                settled: size == 0,
-                searched: None,
-            });
-        }
-        if !rest.0.is_empty() {
-            return Err(no_index("it goes on after its last block"));
-        }
+        let blocks = blocks_of_index(&plan, written, rest)?;
         let open = |path: &Path| File::options().read(true).write(true).open(path);
         let (file, sums) = (open(file)?, open(sums)?);
         if sums.metadata()?.len() < written {
@@ -326,6 +395,76 @@ impl Stored {
         Ok(stored)
     }
 
+    /// Makes what a run left of a file, by the index `index`, into what there is of it in packets of
+    /// `symbol` bytes, for [`Stored::resume`] to go on with: a page that is written anew with another
+    /// matrix shows the same file in packets of another size.
+    ///
+    /// The file on disk is not touched. A symbol lies in it where its bytes lie in the file that
+    /// arrives, however that is cut into symbols, so a symbol of the new size is there if all of its
+    /// bytes are: if every symbol of the old size that it has a part of arrived or was solved for. One
+    /// that has a part of a symbol that is missing is missing, and what there is of it is read again.
+    /// The sums are sums of symbols of the old size and tell nothing of the new ones: they are dropped,
+    /// and `sums` is emptied.
+    ///
+    /// The index is written first and in one step, and it names no sums: whatever cuts this off, the
+    /// index that is found afterwards goes with the two files.
+    pub fn recut(sums: &Path, index: &Path, symbol: usize) -> io::Result<Recut> {
+        assert!(symbol > 0, "a symbol has to hold a byte at least");
+        let bytes = fs::read(index)?;
+        let (kept, written, rest) = index_of(&bytes)?;
+        let before = Plan::new(kept.length, kept.symbol);
+        let left = blocks_of_index(&before, written, rest)?;
+        let arrived = |plan: &Plan, blocks: &[Progress]| {
+            (held_of(plan, blocks) as u64 * plan.symbol as u64).min(plan.length)
+        };
+        // how many of the old symbols are missing before each of them, counted through the file
+        let mut missing = Vec::with_capacity(before.symbols() + 1);
+        missing.push(0usize);
+        for (block, progress) in left.iter().enumerate() {
+            for at in 0..before.block(block) {
+                let there = progress.done || bit(&progress.there, at);
+                missing.push(missing[missing.len() - 1] + usize::from(!there));
+            }
+        }
+        let plan = Plan::new(kept.length, symbol);
+        let blocks = (0..plan.blocks())
+            .map(|block| {
+                let range = plan.range(block);
+                let mut there = vec![0u64; range.len().div_ceil(64)];
+                for (at, place) in range.clone().enumerate() {
+                    let from = place as u64 * symbol as u64;
+                    let to = (from + symbol as u64).min(kept.length);
+                    let first = (from / kept.symbol as u64) as usize;
+                    let last = ((to - 1) / kept.symbol as u64) as usize;
+                    if missing[last + 1] == missing[first] {
+                        set(&mut there, at);
+                    }
+                }
+                let count = ones(&there).count();
+                Progress {
+                    there,
+                    count,
+                    sums: Vec::new(),
+                    tried: 0,
+                    done: count == range.len(),
+                    settled: range.is_empty(),
+                    searched: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let recut = Recut {
+            before: kept.symbol,
+            symbol,
+            had: arrived(&before, &left),
+            has: arrived(&plan, &blocks),
+        };
+        put_index(index, &index_bytes(&plan, kept.checksum, 0, &blocks))?;
+        let sums = File::options().write(true).open(sums)?;
+        sums.set_len(0)?;
+        sums.sync_data()?;
+        Ok(recut)
+    }
+
     /// Writes the index, if one is kept and a packet has arrived since it was last written.
     ///
     /// The two files are on disk before the index that names what is in them, and the index takes the
@@ -341,29 +480,10 @@ impl Stored {
         }
         self.file.sync_data()?;
         self.sums.sync_data()?;
-        let mut bytes = INDEX.to_vec();
-        bytes.extend(self.plan.length.to_be_bytes());
-        bytes.extend(self.checksum.to_be_bytes());
-        bytes.extend((self.plan.symbol as u64).to_be_bytes());
-        bytes.extend(self.written.to_be_bytes());
-        for progress in &self.blocks {
-            bytes.push(u8::from(progress.done));
-            for word in &progress.there {
-                bytes.extend(word.to_be_bytes());
-            }
-            bytes.extend((progress.sums.len() as u32).to_be_bytes());
-            for (sequence, at) in &progress.sums {
-                bytes.extend(sequence.to_be_bytes());
-                bytes.extend(at.to_be_bytes());
-            }
-        }
-        bytes.extend(crc::checksum(&bytes).to_be_bytes());
-        let mut aside = index.clone().into_os_string();
-        aside.push(".new");
-        let mut file = File::create(&aside)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-        fs::rename(&aside, index)?;
+        put_index(
+            index,
+            &index_bytes(&self.plan, self.checksum, self.written, &self.blocks),
+        )?;
         self.indexed_at = Instant::now();
         self.unwritten = false;
         Ok(())
@@ -866,14 +986,7 @@ impl Stored {
 
     /// How many symbols' worth of packets count towards the file, of [`Plan::symbols`].
     pub fn held(&self) -> usize {
-        self.blocks
-            .iter()
-            .enumerate()
-            .map(|(index, progress)| match progress.done {
-                true => self.plan.block(index),
-                false => (progress.count + progress.sums.len()).min(self.plan.block(index)),
-            })
-            .sum()
+        held_of(&self.plan, &self.blocks)
     }
 
     /// How many bytes of the file that comes to.
@@ -1937,5 +2050,225 @@ mod tests {
         for path in [&path, &sums, &index] {
             fs::remove_file(path).unwrap();
         }
+    }
+
+    /// The bytes of a file that are there: those of every symbol that arrived or was solved for.
+    fn known(stored: &Stored) -> Vec<bool> {
+        let mut known = vec![false; stored.plan.length as usize];
+        for (block, progress) in stored.blocks.iter().enumerate() {
+            for at in 0..stored.plan.block(block) {
+                if progress.done || bit(&progress.there, at) {
+                    let (offset, length) = stored.place(block, at);
+                    known[offset as usize..][..length].fill(true);
+                }
+            }
+        }
+        known
+    }
+
+    #[test]
+    fn file_is_gone_on_with_in_packets_of_another_size() {
+        // ten symbols of 100 bytes, of which five arrived, and a sum
+        let file = bytes(1000, 31);
+        let (path, sums) = names();
+        let index = path.with_extension("index");
+        let encoder = Encoder::new(&file, 7, 100);
+        let mut stored = Stored::create(&path, &sums, 1000, 7, 100)
+            .unwrap()
+            .indexed(&index)
+            .unwrap();
+        for sequence in [0, 1, 2, 5, 9, 12] {
+            assert!(stored.take(0, sequence, &encoder.packet(0, sequence)).unwrap());
+        }
+        assert_eq!((stored.held(), stored.received()), (6, 600));
+        stored.save().unwrap();
+        drop(stored);
+        let left = fs::read(&path).unwrap();
+        assert_eq!(fs::metadata(&sums).unwrap().len(), 100);
+
+        // In symbols of 150 bytes the file has seven, the last of them 100 bytes. The first two are
+        // all there, and so is the last; the third has a part of the fourth symbol of 100 bytes, which
+        // is missing, and so has every other.
+        let recut = Stored::recut(&sums, &index, 150).unwrap();
+        let said = Recut {
+            before: 100,
+            symbol: 150,
+            had: 600,
+            has: 450,
+        };
+        assert_eq!(recut, said);
+        let kept = Kept {
+            length: 1000,
+            checksum: 7,
+            symbol: 150,
+        };
+        assert_eq!(Stored::kept(&index).unwrap(), Some(kept));
+        // the file is as it was, and the sum, which is one of symbols of 100 bytes, is gone
+        assert_eq!(fs::read(&path).unwrap(), left);
+        assert_eq!(fs::metadata(&sums).unwrap().len(), 0);
+        let mut stored = Stored::resume(&path, &sums, &index, None).unwrap();
+        assert_eq!((stored.held(), stored.received()), (3, 450));
+        // what is there is not taken again, and the others make the file
+        let encoder = Encoder::new(&file, 7, 150);
+        let new = (0..7)
+            .map(|sequence| stored.take(0, sequence, &encoder.packet(0, sequence)).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(new, [false, false, true, true, true, true, false]);
+        assert!(stored.is_complete());
+        assert_eq!(fs::read(&path).unwrap(), file);
+        // and back, with nothing missing: every symbol of 100 bytes is there
+        stored.save().unwrap();
+        drop(stored);
+        let recut = Stored::recut(&sums, &index, 100).unwrap();
+        assert_eq!((recut.had, recut.has), (1000, 1000));
+        let stored = Stored::resume(&path, &sums, &index, None).unwrap();
+        assert_eq!((stored.held(), stored.is_complete()), (10, true));
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&sums).unwrap();
+        fs::remove_file(&index).unwrap();
+    }
+
+    #[test]
+    fn every_packet_whose_bytes_are_all_there_counts_in_packets_of_another_size() {
+        // Three blocks of 433 symbols of 100 bytes, and a camera that misses one frame in five. The run
+        // is stopped in the first block, with one block whole by its sums, or with two; the page goes on
+        // with larger packets or smaller ones, down to a few bytes and up to most of the file in one.
+        let file = bytes(129_950, 32);
+        for (stop, symbol, section) in [
+            (300, 77, None),
+            (700, 250, Some(10_000)),
+            (1250, 130, Some(10_000)),
+            (1250, 33, None),
+            (1500, 7, Some(10_000)),
+            (1500, 100_000, None),
+            (40, 99, None),
+        ] {
+            let (path, sums) = names();
+            let index = path.with_extension("index");
+            let checks = section.map(|section| Arc::new(Checks::in_sections("f", &file, section)));
+            let encoder = Encoder::new(&file, 9, 100);
+            let schedule = Schedule::new(encoder.plan().clone(), 10);
+            let mut stored = Stored::create(&path, &sums, file.len() as u64, 9, 100)
+                .unwrap()
+                .indexed(&index)
+                .unwrap();
+            if let Some(checks) = &checks {
+                stored = stored.checked(checks.clone());
+            }
+            let mut state = 77u32;
+            let mut lost = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.is_multiple_of(5)
+            };
+            for frame in 0..stop {
+                let (block, sequence) = schedule.turn(frame);
+                if !lost() {
+                    stored
+                        .take(block, sequence, &encoder.packet(block, sequence))
+                        .unwrap();
+                }
+            }
+            assert!(!stored.is_complete());
+            let (there, had) = (known(&stored), stored.received());
+            stored.save().unwrap();
+            drop(stored);
+
+            let recut = Stored::recut(&sums, &index, symbol).unwrap();
+            let mut stored = Stored::resume(&path, &sums, &index, checks.clone()).unwrap();
+            let said = Recut {
+                before: 100,
+                symbol,
+                had,
+                has: stored.received(),
+            };
+            assert_eq!(recut, said, "stopped after {stop} frames");
+            // a symbol is there if all of its bytes were, and only then; no sum is
+            for (block, progress) in stored.blocks.iter().enumerate() {
+                let size = stored.plan.block(block);
+                for at in 0..size {
+                    let (offset, length) = stored.place(block, at);
+                    let all = there[offset as usize..][..length].iter().all(|there| *there);
+                    assert_eq!(
+                        bit(&progress.there, at),
+                        all,
+                        "symbol {at} of block {block}, of {symbol} bytes"
+                    );
+                }
+                assert_eq!(progress.done, progress.count == size);
+                assert!(progress.sums.is_empty());
+            }
+            // the file comes together from there, by the page with the other matrix
+            let encoder = Encoder::new(&file, 9, symbol);
+            let schedule = Schedule::new(encoder.plan().clone(), 10);
+            let mut frame = 0;
+            while !stored.is_complete() {
+                let (block, sequence) = schedule.turn(frame);
+                frame += 1;
+                if !lost() {
+                    stored
+                        .take(block, sequence, &encoder.packet(block, sequence))
+                        .unwrap();
+                }
+                assert!(frame < 400_000, "the file never came together");
+            }
+            assert!(fs::read(&path).unwrap() == file, "the file as it was sent");
+            assert_eq!(stored.take_notes(), []);
+            let sections = section.map(|section| file.len().div_ceil(section as usize));
+            assert_eq!(stored.sound(), sections.map(|sections| (sections, sections)));
+            fs::remove_file(&path).unwrap();
+            fs::remove_file(&sums).unwrap();
+            fs::remove_file(&index).unwrap();
+        }
+    }
+
+    #[test]
+    fn packet_that_was_misread_before_the_packets_changed_their_size_does_not_stay_in_the_file() {
+        // forty symbols of 100 bytes in sections of 1000; thirty-one of them arrive, the eighth misread
+        let file = bytes(4000, 33);
+        let (stored, encoder, path, sums) = checked(&file, 100, 1000);
+        let index = path.with_extension("index");
+        let mut stored = stored.indexed(&index).unwrap();
+        for sequence in 0..31 {
+            let mut packet = encoder.packet(0, sequence);
+            if sequence == 7 {
+                packet = misread(packet);
+            }
+            assert!(stored.take(0, sequence, &packet).unwrap());
+        }
+        stored.save().unwrap();
+        drop(stored);
+        // In symbols of 130 bytes, the bytes that are wrong lie in two symbols, which both count as
+        // there. No one packet accounts for that, so the block is read anew once it is whole and
+        // its sums have said so.
+        Stored::recut(&sums, &index, 130).unwrap();
+        let checks = Arc::new(Checks::in_sections("f", &file, 1000));
+        let mut stored = Stored::resume(&path, &sums, &index, Some(checks)).unwrap();
+        assert_eq!(stored.held(), 23);
+        let encoder = Encoder::new(&file, 9, 130);
+        let schedule = Schedule::new(encoder.plan().clone(), 10);
+        let (mut frame, mut notes) = (0, Vec::new());
+        while !stored.is_complete() {
+            let (block, sequence) = schedule.turn(frame);
+            frame += 1;
+            stored
+                .take(block, sequence, &encoder.packet(block, sequence))
+                .unwrap();
+            notes.extend(stored.take_notes());
+            assert!(frame < 10_000, "the file never came together: {notes:?}");
+        }
+        assert!(fs::read(&path).unwrap() == file, "the file as it was sent");
+        assert_eq!(
+            notes,
+            [
+                Note::Doubted { section: 0, from: 0 },
+                Note::Dropped { section: 0, from: 0 }
+            ]
+        );
+        assert_eq!(stored.sound(), Some((4, 4)));
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&sums).unwrap();
+        fs::remove_file(&index).unwrap();
     }
 }

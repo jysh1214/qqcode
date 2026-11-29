@@ -15,7 +15,7 @@ use crate::crc;
 use crate::fountain::Decoder;
 use crate::packet::{Frame, Origin};
 use crate::scan::{Found, Outline, Scanner};
-use crate::stored::Stored;
+use crate::stored::{Recut, Stored};
 
 /// What became of one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +117,9 @@ pub struct Pipeline {
     begun: bool,
     /// How many bytes there were of a file that is gone on with, until [`Pipeline::take_resumed`] asks
     resumed: Option<u64>,
+    /// What became of a file that is gone on with in packets of another size, until
+    /// [`Pipeline::take_recut`] asks
+    recut: Option<Recut>,
     /// The blocks of a web page that are solved and kept in memory, as far as they reach
     kept: Vec<u8>,
     /// The checksums of the one file that is taken, see [`Pipeline::checked`]
@@ -152,11 +155,14 @@ impl Pipeline {
     /// [`Pipeline::save`].
     ///
     /// If the three are there when the first packet of this run is read, and they are of the file on
-    /// show in packets of the size on show, nothing is made anew: what had arrived counts, and
-    /// [`Pipeline::take_resumed`] says how much that is. If they are of another file, or of packets of
-    /// another size, that packet is an error, and they stay as they are: what took hours to read is not
-    /// thrown away for a page that shows something else. What this run began itself is made anew for
-    /// another file or another matrix, as without an index.
+    /// show, nothing is made anew: what had arrived counts, and [`Pipeline::take_resumed`] says how much
+    /// that is. If the page shows the file in packets of another size, as one that was written anew
+    /// with another matrix does, what had arrived is gone on with in those: every packet of the new size
+    /// whose bytes are all there counts, the sums are dropped, and [`Pipeline::take_recut`] says what
+    /// became of it ([`Stored::recut`]). So it is when the page changes its matrix while it is read.
+    /// If the three are of another file, that packet is an error, and they stay as they are: what took
+    /// hours to read is not thrown away for a page that shows something else. What this run began
+    /// itself is made anew for another file, as without an index.
     pub fn resuming(mut self, index: &Path) -> Self {
         self.index = Some(index.to_owned());
         self
@@ -265,7 +271,8 @@ impl Pipeline {
                 ..
             } => (block, sequence, bytes),
         };
-        // packets of another size are those of another matrix, with which the page begins anew
+        // packets of another size are those of another matrix, with which the page begins anew: what is
+        // on disk of the file is gone on with, what is in memory is not
         let symbol = match &self.transfer {
             Some(Transfer::Packets(decoder)) => Some(decoder.plan().symbol),
             Some(Transfer::Stored(stored)) => Some(stored.plan().symbol),
@@ -273,6 +280,10 @@ impl Pipeline {
         };
         if symbol != Some(bytes.len()) {
             self.kept.clear();
+            // the index has to say what there is before the files are let go of and made over
+            if let Some(Transfer::Stored(mut stored)) = self.transfer.take() {
+                stored.save().context("can't write the file as it arrives")?;
+            }
             self.transfer = Some(if self.store.is_some() {
                 Transfer::Stored(self.begin(origin, bytes.len())?)
             } else {
@@ -322,16 +333,24 @@ impl Pipeline {
     fn begin(&mut self, origin: Origin, symbol: usize) -> Result<Stored> {
         let (part, sums) = self.store.clone().expect("a place for the file");
         let name = part.display();
+        // what another run left, or what this one has of the file in packets of another size
+        let first = !self.begun;
+        self.begun = true;
         let left = match &self.index {
             // an index without the file it is of is of nothing
-            Some(index) if !self.begun && part.exists() => {
-                Stored::kept(index).with_context(|| format!("can't read {}", index.display()))?
-            }
+            Some(index) if part.exists() => match Stored::kept(index) {
+                Ok(left) => left,
+                // what this run wrote itself is not in the way of the file on show
+                Err(_) if !first => None,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("can't read {}", index.display()));
+                }
+            },
             _ => None,
         };
-        self.begun = true;
         if let (Some(left), Some(index)) = (left, &self.index) {
-            if (left.length, left.checksum) != (origin.length, origin.checksum) {
+            let same = (left.length, left.checksum) == (origin.length, origin.checksum);
+            if first && !same {
                 bail!(
                     "{name} has what arrived of another file, one of {} bytes with the CRC-32 {:08x}, and is not \
                      thrown away for the file on show: it is to be moved or removed first",
@@ -339,18 +358,17 @@ impl Pipeline {
                     left.checksum
                 );
             }
-            if left.symbol != symbol {
-                bail!(
-                    "{name} has what arrived of this file in packets of {} bytes, and the page shows packets of \
-                     {symbol} bytes now. The file is gone on with by the matrix that it was begun with; for \
-                     another one, {name} is to be removed first, and the file begins anew",
-                    left.symbol
-                );
+            if same {
+                if left.symbol != symbol {
+                    let recut = Stored::recut(&sums, index, symbol)
+                        .with_context(|| format!("can't go on with {name} in packets of {symbol} bytes"))?;
+                    self.recut = Some(recut);
+                }
+                let stored = Stored::resume(&part, &sums, index, self.checks.clone())
+                    .with_context(|| format!("can't go on with {name} by {}", index.display()))?;
+                self.resumed = Some(stored.received());
+                return Ok(stored);
             }
-            let stored = Stored::resume(&part, &sums, index, self.checks.clone())
-                .with_context(|| format!("can't go on with {name} by {}", index.display()))?;
-            self.resumed = Some(stored.received());
-            return Ok(stored);
         }
         let mut stored = Stored::create(&part, &sums, origin.length, origin.checksum, symbol)
             .with_context(|| format!("can't write {name}"))?;
@@ -381,6 +399,12 @@ impl Pipeline {
     /// runs before this one.
     pub fn take_resumed(&mut self) -> Option<u64> {
         self.resumed.take()
+    }
+
+    /// Once after a file was gone on with in packets of another size than it was begun in: what became
+    /// of what had arrived.
+    pub fn take_recut(&mut self) -> Option<Recut> {
+        self.recut.take()
     }
 
     /// Ends the collecting of the file: with the file, or with nothing if its checksum is wrong or those
