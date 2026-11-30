@@ -22,7 +22,10 @@ use qqcode::fountain::{self, Plan, Schedule};
 use qqcode::packet::{OVERHEAD, Origin};
 use qqcode::tiles::{self, Code, Grid};
 #[cfg(test)]
-use qqcode::{fountain::Encoder, packet::Frame};
+use qqcode::{
+    fountain::{Asked, Encoder},
+    packet::Frame,
+};
 
 const TEMPLATE: &str = include_str!("page.html");
 
@@ -75,6 +78,12 @@ impl<'a> Show<'a> {
             schedule: Schedule::new(encoder.plan().clone(), format.spare),
             encoder,
         }
+    }
+
+    /// Shows from its frame 0 on what `asked` says, from the sum `from` of every block, as a page does
+    /// that was told what a reader lacks; the whole file again if nothing is asked for.
+    pub fn ask(&mut self, asked: Option<&Asked>, from: u32) {
+        self.schedule.ask(asked, from);
     }
 
     /// How many frames it takes at least to make the file: one for each symbol.
@@ -156,7 +165,7 @@ pub fn page(name: &str, origin: Origin, held: Option<&[u8]>, format: Format) -> 
     let colours = tiles::COLOURS.map(|[red, green, blue]| format!("[{red},{green},{blue}]"));
     let meta = format!(
         "{{\"name\":\"{}\",\"checksum\":{},\"length\":{},\"embedded\":{},\"pace\":{},\"plan\":{{\"block\":{},\
-         \"group\":{},\"spare\":{},\"again\":{}}},\"colours\":[{}],\"matrix\":{{\"columns\":{},\"rows\":{},\"pitch\":{},\
+         \"group\":{},\"spare\":{},\"again\":{},\"share\":{}}},\"colours\":[{}],\"matrix\":{{\"columns\":{},\"rows\":{},\"pitch\":{},\
          \"sub\":{},\"border\":{},\"anchor\":{},\"module\":{},\"code\":\"{}\",\"symbolParity\":{},\
          \"colourParity\":{},\"bits\":{},\"data\":[{},{}]}}}}",
         json(name),
@@ -168,6 +177,7 @@ pub fn page(name: &str, origin: Origin, held: Option<&[u8]>, format: Format) -> 
         fountain::GROUP,
         format.spare,
         fountain::AGAIN,
+        fountain::SHARE,
         colours.join(","),
         grid.columns,
         grid.rows,
@@ -394,7 +404,7 @@ mod tests {
         assert!(held.contains(&format!(">{}</script>", base64(&file))));
         assert!(held.contains(&format!(
             "{{\"name\":\"notes.bin\",\"checksum\":{},\"length\":1000,\"embedded\":true,\"pace\":20,\"plan\":{{\"block\":512,\
-             \"group\":16,\"spare\":25,\"again\":10}},\"colours\":[[255,255,255],[0,255,255],[255,0,255],[255,255,0]],\
+             \"group\":16,\"spare\":25,\"again\":10,\"share\":4}},\"colours\":[[255,255,255],[0,255,255],[255,0,255],[255,255,0]],\
              \"matrix\":{{\"columns\":176,\"rows\":99,\"pitch\":9,\"sub\":2,\"border\":4,\"anchor\":6,\"module\":6,\
              \"code\":\"rs\",\"symbolParity\":64,\"colourParity\":40,\"bits\":6,\"data\":[3,4]}}}}",
             origin.checksum
@@ -607,7 +617,7 @@ mod tests {
             ..format(Shape::Square, 4)
         };
         let name = format!("{}ü.bin", "n".repeat(letters));
-        let show = Show::new(&name, &file, square);
+        let mut show = Show::new(&name, &file, square);
         assert_eq!(show.frames(), 8850);
         // the first group and its sums, the second group, the end of a round and the rounds after it
         let frames = [
@@ -615,7 +625,7 @@ mod tests {
             13_281, 13_282, 500_000,
         ];
         let driver = r#"
-            const [page, bytes, ...frames] = Deno.args;
+            const [page, bytes, asks, ...frames] = Deno.args;
             const text = await Deno.readTextFile(page);
             const script = text.split("<script>")[1].split("</script>")[0];
             const meta = JSON.parse(text.split('<script id="meta" type="application/json">')[1].split("</script>")[0]);
@@ -634,12 +644,38 @@ mod tests {
             const show = new Show(meta, read);
             const hex = (tiles) => Array.from(tiles, (tile) => tile.toString(16).padStart(2, "0")).join("");
             console.log(hex(show.tiles(null)));
-            for (const frame of frames.map(Number)) {
-              await show.prepare(frame, 75);
-              console.log(hex(show.tiles(frame)));
-              if (show.fountain.held.size > 2) throw new Error("more than two groups of the file are held");
+            // the whole file, and then what the page is asked for, each from a sum of its own
+            for (const ask of [null, ...JSON.parse(asks)]) {
+              if (ask) show.ask(ask[0], ask[1]);
+              for (const frame of frames.map(Number)) {
+                await show.prepare(frame, 75);
+                console.log(hex(show.tiles(frame)));
+                if (show.fountain.held.size > 2) throw new Error("more than two groups of the file are held");
+              }
             }
         "#;
+        // Both groups, the first with two shares, in rounds of 136 frames; the second group alone, in
+        // rounds of 24; and nothing, which is the whole file again.
+        let asks = [
+            (
+                Asked {
+                    parts: vec![(0, 2), (1, 1)],
+                },
+                1u32 << 24,
+            ),
+            (Asked { parts: vec![(1, 3)] }, u32::MAX / 2 - 1),
+            (Asked { parts: Vec::new() }, 7),
+        ];
+        assert_eq!(
+            asks.clone().map(|(asked, _)| asked.to_string()),
+            ["1x2 2", "2x3", ""]
+        );
+        let asks_said = format!(
+            "[{}]",
+            asks.clone()
+                .map(|(asked, from)| format!("[\"{asked}\",{from}]"))
+                .join(",")
+        );
         let dir = std::env::temp_dir().join(format!(
             "qqcode-show-page-{}-{}",
             name_of(code),
@@ -658,6 +694,7 @@ mod tests {
                 .arg(dir.join("driver.js"))
                 .arg(dir.join("page.html"))
                 .arg(dir.join("file.bin"))
+                .arg(&asks_said)
                 .args(frames.map(|frame| frame.to_string()))
                 .output();
             let Ok(run) = run else {
@@ -672,15 +709,151 @@ mod tests {
                 Some(hex(show.tiles(None)).as_str()),
                 "the start screen"
             );
-            for frame in frames {
-                assert_eq!(
-                    lines.next(),
-                    Some(hex(show.tiles(Some(frame))).as_str()),
-                    "frame {frame}"
-                );
+            show.ask(None, 0);
+            let whole = frames.map(|frame| hex(show.tiles(Some(frame))));
+            for (frame, tiles) in frames.iter().zip(&whole) {
+                assert_eq!(lines.next(), Some(tiles.as_str()), "frame {frame}");
             }
+            for (asked, from) in &asks {
+                show.ask(Some(asked), *from);
+                for frame in frames {
+                    let tiles = hex(show.tiles(Some(frame)));
+                    assert_eq!(lines.next(), Some(tiles.as_str()), "frame {frame} of {asked}");
+                    // what is asked for is something else than the whole file, and nothing asked is not
+                    let same = whole.contains(&tiles);
+                    assert_eq!(same, asked.parts.is_empty(), "frame {frame} of {asked}");
+                }
+            }
+            assert_eq!(lines.next(), None);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the page makes of what somebody types into it: the parts and their shares as `qqcode` says
+    /// them, or why that can't be shown. It takes a JavaScript engine to find out.
+    #[test]
+    fn page_takes_what_a_reader_lacks_as_the_reader_says_it() {
+        let driver = r#"
+            const text = await Deno.readTextFile(Deno.args[0]);
+            const script = text.split("<script>")[1].split("</script>")[0];
+            const { askedParts, askedFrom } = new Function(script + "; return { askedParts, askedFrom };")();
+            const groups = Number(Deno.args[1]);
+            for (const typed of Deno.args.slice(2)) {
+              try {
+                console.log(JSON.stringify(askedParts(typed, groups)));
+              } catch (error) {
+                console.log(error.message);
+              }
+            }
+            // where the sums of what is asked for begin: far beyond the rounds, never the same twice
+            const from = Array.from({ length: 1000 }, askedFrom);
+            console.log(from.every((sum) => Number.isInteger(sum) && sum >= 2 ** 24 && sum < 2 ** 31), new Set(from).size > 990);
+        "#;
+        let said = |parts: &[(usize, usize)]| {
+            Asked {
+                parts: parts.to_vec(),
+            }
+            .to_string()
+        };
+        let pairs = |parts: &[(usize, usize)]| {
+            let pairs = parts.iter().map(|(group, shares)| format!("[{group},{shares}]"));
+            format!("[{}]", pairs.collect::<Vec<_>>().join(","))
+        };
+        // as the reader says them, and as the page has them: groups from 0, each with its shares
+        let lists: [&[(usize, usize)]; 4] = [
+            &[(0, 1)],
+            &[(1, 4), (4, 1), (6, 3), (7, 3), (8, 3)],
+            &[
+                (3, 2),
+                (4, 5),
+                (8, 9),
+                (9, 9),
+                (17, 1),
+                (19, 1),
+                (20, 1),
+                (21, 2),
+                (72, 9),
+            ],
+            &[],
+        ];
+        assert_eq!(said(lists[1]), "2x4 5 7-9x3");
+        let typed = [
+            // commas, other signs for the shares, and more room than it takes
+            ("  2X4,5 ,7-9*3\n", pairs(lists[1])),
+            ("9 3-4x2 1", "[[0,1],[2,2],[3,2],[8,1]]".to_owned()),
+            // as a keyboard for another script types it, in full width, and with a sign for times
+            (
+                "４ｘ２\u{3000}５－６Ｘ３，9\u{d7}7",
+                "[[3,2],[4,3],[5,3],[8,7]]".to_owned(),
+            ),
+            ("73x99", "[[72,99]]".to_owned()),
+            ("7-", "\"7-\" names no parts, as 7, 7-9 or 7-9x3 do".to_owned()),
+            ("4x", "\"4x\" names no parts, as 7, 7-9 or 7-9x3 do".to_owned()),
+            (
+                "four",
+                "\"four\" names no parts, as 7, 7-9 or 7-9x3 do".to_owned(),
+            ),
+            ("3 -4", "\"-4\" names no parts, as 7, 7-9 or 7-9x3 do".to_owned()),
+            ("1.5", "\"1.5\" names no parts, as 7, 7-9 or 7-9x3 do".to_owned()),
+            ("0", "\"0\": the file has the parts 1 to 73".to_owned()),
+            ("5 74", "\"74\": the file has the parts 1 to 73".to_owned()),
+            ("9-7", "\"9-7\": the file has the parts 1 to 73".to_owned()),
+            (
+                "70-80x2",
+                "\"70-80x2\": the file has the parts 1 to 73".to_owned(),
+            ),
+            (
+                "99999999999999999999999",
+                "\"99999999999999999999999\": the file has the parts 1 to 73".to_owned(),
+            ),
+            ("4x0", "\"4x0\": a part has 1 to 99 shares".to_owned()),
+            ("4x100", "\"4x100\": a part has 1 to 99 shares".to_owned()),
+            ("4-6 5x2", "part 5 is there twice".to_owned()),
+            ("7 7", "part 7 is there twice".to_owned()),
+        ];
+        let dir = std::env::temp_dir().join(format!("qqcode-show-asked-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("driver.js"), driver).unwrap();
+        fs::write(dir.join("page.html"), TEMPLATE).unwrap();
+        let run = |groups: &str, typed: Vec<String>| {
+            Command::new("deno")
+                .arg("run")
+                .arg("--allow-read")
+                .arg(dir.join("driver.js"))
+                .arg(dir.join("page.html"))
+                .arg(groups)
+                .args(typed)
+                .output()
+        };
+        let all = lists.iter().map(|list| said(list));
+        let many = run(
+            "73",
+            all.chain(typed.iter().map(|(typed, _)| (*typed).to_owned()))
+                .collect(),
+        );
+        let one = run("1", vec!["1x3".to_owned(), "2".to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+        let (Ok(many), Ok(one)) = (many, one) else {
+            eprintln!("deno is not installed: what the page makes of what it is asked for is not tried");
+            return;
+        };
+        assert!(many.status.success(), "{}", String::from_utf8_lossy(&many.stderr));
+        let printed = String::from_utf8(many.stdout).unwrap();
+        let mut lines = printed.lines();
+        for list in lists {
+            assert_eq!(lines.next(), Some(pairs(list).as_str()), "{}", said(list));
+        }
+        for (typed, made) in &typed {
+            assert_eq!(lines.next(), Some(made.as_str()), "{typed:?}");
+        }
+        assert_eq!(lines.next(), Some("true true"));
+        assert_eq!(lines.next(), None);
+        // a file of one part
+        assert!(one.status.success(), "{}", String::from_utf8_lossy(&one.stderr));
+        assert_eq!(
+            String::from_utf8(one.stdout).unwrap(),
+            "[[0,3]]\n\"2\": the file has part 1 alone\ntrue true\n"
+        );
     }
 
     /// Where `+` and `-` take a page from the pace it has: a frame a second further, and no further than

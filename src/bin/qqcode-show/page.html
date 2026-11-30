@@ -14,11 +14,12 @@
   #notes p { margin: 2px 0; }
   #say { font-weight: 600; }
   #keys, #facts { color: #666; }
+  #asked { font: inherit; width: 60em; max-width: 90%; }
 </style>
 </head>
 <body>
 <canvas id="matrix"></canvas>
-<div id="notes"><p id="say"></p><p id="pick" hidden><input id="chosen" type="file"></p><p id="facts"></p><p id="keys"></p></div>
+<div id="notes"><p id="say"></p><p id="pick" hidden><input id="chosen" type="file"></p><p id="ask" hidden><input id="asked" type="text" autocomplete="off" spellcheck="false"></p><p id="facts"></p><p id="keys"></p></div>
 <script id="meta" type="application/json">{{META}}</script>
 <script id="file" type="application/octet-stream">{{FILE}}</script>
 <script>
@@ -294,14 +295,48 @@ function terms(fileChecksum, block, sequence, size) {
   return words;
 }
 
+// What a reader lacks, as qqcode says it and somebody types it: "2x4 5 7-9x3" is part 2 with four shares,
+// part 5 with one and the parts 7 to 9 with three each. They come back in their order as groups, which are
+// counted from 0, each with its shares; nothing at all is nothing asked for. What is no such list is an
+// error that says why. Digits and letters of full width, as a keyboard for another script types them, are
+// read as the plain ones.
+function askedParts(text, groups) {
+  const shares = new Map();
+  for (const word of text.normalize("NFKC").split(/[\s,;]+/)) {
+    if (!word) continue;
+    const match = /^(\d+)(?:-(\d+))?(?:[xX*\u00d7](\d+))?$/.exec(word);
+    if (!match) throw new Error(`"${word}" names no parts, as 7, 7-9 or 7-9x3 do`);
+    const first = Number(match[1]), last = Number(match[2] ?? match[1]), each = Number(match[3] ?? 1);
+    if (first < 1 || last < first || last > groups) {
+      throw new Error(`"${word}": the file has ${groups === 1 ? "part 1 alone" : `the parts 1 to ${groups}`}`);
+    }
+    if (each < 1 || each > 99) throw new Error(`"${word}": a part has 1 to 99 shares`);
+    for (let part = first; part <= last; part++) {
+      if (shares.has(part)) throw new Error(`part ${part} is there twice`);
+      shares.set(part, each);
+    }
+  }
+  return [...shares].sort((one, other) => one[0] - other[0]).map(([part, each]) => [part - 1, each]);
+}
+
+// A sum to begin with that no round of the page gets to in years, and no two of these come near each
+// other but by a chance in thousands: what is asked for is shown from there on.
+function askedFrom() {
+  const chance = crypto.getRandomValues(new Uint32Array(1))[0];
+  return (1 << 24) + chance % (2 ** 31 - (1 << 24));
+}
+
 class Fountain {
   // `read(from, to)` promises the bytes of the file from `from` up to `to`; `plan` says how many symbols
-  // a block has at most, how many blocks a group, and how many sums in a hundred a round has to spare
+  // a block has at most, how many blocks a group, how many sums in a hundred a round has to spare, and
+  // how many sums a share is in a round of what is asked for
   constructor(read, origin, symbol, plan) {
     this.read = read;
     this.origin = origin;
     this.symbol = symbol;
     this.perGroup = plan.group;
+    this.share = plan.share;
+    this.asked = null;
     const symbols = Math.ceil(origin.length / symbol), count = Math.max(1, Math.ceil(symbols / plan.block));
     this.symbols = symbols;
     this.blocks = [];
@@ -334,19 +369,51 @@ class Fountain {
     this.loading = new Map();
   }
 
+  // Shows from frame 0 on what a reader asked for and nothing else: sums alone, of the groups in `parts`,
+  // which has each with its shares, and of every block from the sum `from` of its sequence on. Nothing
+  // asked for is the whole file again.
+  ask(parts, from) {
+    if (!parts || parts.length === 0) {
+      this.asked = null;
+      return;
+    }
+    const each = [], starts = [0];
+    for (const [group, shares] of parts) {
+      const first = this.perGroup * group, blocks = Math.min(first + this.perGroup, this.blocks.length) - first;
+      each.push(shares * this.share);
+      starts.push(starts[starts.length - 1] + blocks * shares * this.share);
+    }
+    this.asked = { groups: parts.map(([group]) => group), each, starts, round: starts[parts.length], from };
+  }
+
   // the group, the block and the place in its sequence of the packet in frame `frame`
   turn(frame) {
     if (this.round === 0) return [0, 0, frame >>> 0];
+    // the last of `count` places that begins at `within` or before it
+    const place = (starts, count, within) => {
+      let low = 0, high = count - 1;
+      while (low < high) {
+        const middle = (low + high + 1) >> 1;
+        if (starts[middle] <= within) low = middle; else high = middle - 1;
+      }
+      return low;
+    };
+    const blocksOf = (group) => Math.min(this.perGroup * (group + 1), this.blocks.length) - this.perGroup * group;
+    if (this.asked) {
+      // Every round begins at another place of the order, which follows from its number: a camera that
+      // rests at regular times is not to miss the same groups in each.
+      const { groups, each, starts, round, from } = this.asked;
+      const rounds = Math.floor(frame / round), within = (frame % round + stir(rounds) % round) % round;
+      const at = place(starts, groups.length, within), group = groups[at], blocks = blocksOf(group);
+      const turn = within - starts[at];
+      return [group, this.perGroup * group + turn % blocks, (from + rounds * each[at] + Math.floor(turn / blocks)) >>> 0];
+    }
     // which round, how far into it, and where the groups begin in a round of that kind
     const later = frame >= this.round, rest = frame - this.round;
     const rounds = later ? Math.floor(rest / this.again) : 0, within = later ? rest % this.again : frame;
     const starts = later ? this.starts.later : this.starts.first;
-    let low = 0, high = this.groups - 1;
-    while (low < high) {
-      const middle = (low + high + 1) >> 1;
-      if (starts[middle] <= within) low = middle; else high = middle - 1;
-    }
-    const first = this.perGroup * low, blocks = Math.min(first + this.perGroup, this.blocks.length) - first;
+    const low = place(starts, this.groups, within);
+    const first = this.perGroup * low, blocks = blocksOf(low);
     const turn = within - starts[low];
     // the sums of a later round follow those of all the rounds before it
     const before = later ? this.each.first[low] + rounds * this.each.later[low] : 0;
@@ -376,9 +443,12 @@ class Fountain {
     return this.held.has(this.turn(frame)[0]);
   }
 
-  // promises what the frame `frame` takes, and begins to fetch what the frames some way ahead will
+  // promises what the frame `frame` takes, and begins to fetch what the frames some way ahead will: the
+  // group that comes next among them, as a turn of what is asked for may be over sooner than they are
   prepare(frame, ahead = 0) {
-    const group = this.turn(frame)[0], next = this.turn(frame + ahead)[0];
+    const group = this.turn(frame)[0];
+    let next = group;
+    for (let step = 1; step <= ahead && next === group; step++) next = this.turn(frame + step)[0];
     const ready = this.load(group, next);
     if (next !== group) this.load(next, group).catch(() => {});
     return ready;
@@ -412,6 +482,12 @@ class Show {
   // the bytes of the start screen, and of the frame `frame` of the file
   start() {
     return startFrame(this.matrix.capacity, this.origin, this.meta.name);
+  }
+
+  // the parts that `text` names are what is shown from frame 0 on, from the sum `from` of every block; no
+  // text is the whole file again
+  ask(text, from) {
+    this.fountain.ask(askedParts(text, this.fountain.groups), from);
   }
 
   // what frame() needs of the file is to be asked for first, and waited for
@@ -566,25 +642,33 @@ function begin(meta, read) {
     canvas.style.height = `${matrix.height * scale}px`;
   }
 
-  const state ={ frame: null, playing: false, pace: meta.pace, shown: 0, since: 0, trouble: "" };
+  const state ={ frame: null, playing: false, pace: meta.pace, shown: 0, since: 0, trouble: "", refused: "" };
   const size = show.origin.length === 1 ? "1 byte" : `${show.origin.length} bytes`;
   const fountain = show.fountain, packets = fountain.symbols;
   function tell() {
-    const seconds = Math.ceil(fountain.round / state.pace);
+    // what a reader asked for is shown in rounds of its own
+    const asked = fountain.asked;
+    const some = asked ? `${asked.groups.length} of its ${fountain.groups} parts` : "";
     let where = "";
     if (state.frame !== null) {
-      const round = state.frame < fountain.round ? 1 : 2 + Math.floor((state.frame - fountain.round) / fountain.again);
+      const round = asked ? 1 + Math.floor(state.frame / asked.round)
+        : state.frame < fountain.round ? 1 : 2 + Math.floor((state.frame - fountain.round) / fountain.again);
       const group = fountain.turn(state.frame)[0] + 1;
-      where = `frame ${state.frame + 1}, round ${round}` + (fountain.groups > 1 ? `, part ${group} of ${fountain.groups}` : "");
+      where = `frame ${state.frame + 1}, round ${round}${asked ? " of what was asked for" : ""}` +
+        (fountain.groups > 1 ? `, part ${group} of ${fountain.groups}` : "");
     }
-    document.getElementById("say").textContent = state.trouble || (state.frame === null
-      ? `Ready to show ${meta.name}: ${size}. Point the camera at this; qqcode says so when it has it in view. Enter starts.`
+    document.getElementById("say").textContent = state.trouble || state.refused || (state.frame === null
+      ? `Ready to show ${meta.name}: ${size}${asked ? `, and of them what was asked for, which is in ${some}` : ""}. ` +
+        "Point the camera at this; qqcode says so when it has it in view. Enter starts."
       : `${meta.name}: ${where}${state.playing ? "" : ", paused"}`);
+    const seconds = (frames) => Math.ceil(frames / state.pace);
     document.getElementById("facts").textContent =
       `${matrix.columns}x${matrix.rows} tiles, ${matrix.capacity - 27} bytes a frame, ${state.pace} frames a second: ` +
-      `${packets} frames make the file, the first round of ${fountain.round} takes ${seconds} s`;
+      (asked
+        ? `sums of ${some}, as asked for, in rounds of ${asked.round} frames, which take ${seconds(asked.round)} s`
+        : `${packets} frames make the file, the first round of ${fountain.round} takes ${seconds(fountain.round)} s`);
     document.getElementById("keys").textContent =
-      "enter/space start, pause   + - faster, slower   g start screen   f full screen   h hide these notes";
+      "enter/space start, pause   + - faster, slower   g start screen   p parts to show   f full screen   h hide these notes";
   }
 
   // what the frames of the next seconds take of the file is fetched while those before them are on show
@@ -614,8 +698,52 @@ function begin(meta, read) {
     }
   }
 
+  // What a reader lacks is typed in here, as qqcode says it, and is what the page shows from then on:
+  // enter takes it, escape leaves all as it was, and nothing typed is the whole file from its start.
+  const ask = document.getElementById("ask"), typed = document.getElementById("asked");
+  typed.placeholder = "what qqcode says is lacking, as in 2x4 5 7-9x3; nothing for the whole file again";
+  // notes that were hidden are so again when it is done
+  let hidden = false;
+  function typing(open) {
+    if (open === ask.hidden) hidden = open ? notes.hidden : hidden;
+    ask.hidden = !open;
+    state.refused = "";
+    notes.hidden = open ? false : hidden;
+    if (open) {
+      typed.focus();
+      typed.select();
+    } else {
+      typed.blur();
+    }
+    fit();
+    tell();
+  }
+  typed.addEventListener("input", () => {
+    state.refused = "";
+    tell();
+  });
+  typed.addEventListener("keydown", (event) => {
+    // a key that only ends what a keyboard for another script is putting together
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      typing(false);
+    } else if (event.key === "Enter") {
+      try {
+        show.ask(typed.value, askedFrom());
+      } catch (error) {
+        state.refused = `That can't be shown: ${error.message}.`;
+        tell();
+        return;
+      }
+      // from the first frame of what is shown now, and from the start screen if nothing is on show
+      state.frame = null;
+      if (state.playing) fetching(0); else draw(show.tiles(null));
+      typing(false);
+    }
+  });
+
   window.addEventListener("keydown", (event) => {
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.target === typed) return;
     if (event.key === "Enter" || event.key === " ") {
       // a file without a byte has nothing but its start screen
       state.playing = !state.playing && packets > 0;
@@ -628,6 +756,9 @@ function begin(meta, read) {
       state.playing = false;
       state.frame = null;
       draw(show.tiles(null));
+    } else if (event.key === "p") {
+      // a file without a byte has no parts to ask for
+      if (packets > 0) typing(true);
     } else if (event.key === "f") {
       if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen();
     } else if (event.key === "h") {
@@ -645,7 +776,7 @@ function begin(meta, read) {
   fit();
   requestAnimationFrame(step);
   // for whoever drives the page from outside, as its tests do
-  window.qqcode = { show, state, draw, tell };
+  window.qqcode = { show, state, draw, tell, typing };
 }
 
 if (typeof document !== "undefined") run();

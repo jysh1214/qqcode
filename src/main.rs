@@ -19,6 +19,7 @@ use opencv::{imgcodecs, videoio};
 use qqcode::checks::Checks;
 use qqcode::crc::Checksum;
 use qqcode::digest::{self, Digests};
+use qqcode::fountain;
 use qqcode::packet::Origin;
 use qqcode::scan::{Found, Outline, Scanner};
 use qqcode::{Kind, Outcome, Pipeline, Survey};
@@ -453,6 +454,9 @@ fn main() -> Result<()> {
         bail!("no frame could be read from {}", cli.input);
     }
     eprintln!("{frames} frames read, nothing written");
+    if let Some((parts, asked)) = pipeline.asked() {
+        eprintln!("{}", lacking(parts, &asked));
+    }
     if let Some((held, needed)) = pipeline.packets() {
         let kept = store.map_or(String::new(), |store| {
             format!(
@@ -474,6 +478,21 @@ fn main() -> Result<()> {
         bail!("the file is not whole: none of its packets is at hand{unread}");
     }
     bail!("no frame showed a code of qqcode-show")
+}
+
+/// What is lacking of a file that the page shows in `parts` parts, and how the page is told: it goes on
+/// with the whole file otherwise, and shows much that has arrived.
+fn lacking(parts: usize, asked: &fountain::Asked) -> String {
+    let lacking = match (asked.parts.len(), parts) {
+        (1, 1) => "the one part of the file is not whole".to_owned(),
+        (1, parts) => format!("1 of the {parts} parts of the file is not whole"),
+        (some, parts) if some == parts => format!("none of the {parts} parts of the file is whole"),
+        (some, parts) => format!("{some} of the {parts} parts of the file are not whole"),
+    };
+    format!(
+        "{lacking}; the page shows what is lacking and nothing else, and more of the parts that lack \
+         more, once it is told so: press p on it and type\n{asked}"
+    )
 }
 
 /// Where a file is put together while it arrives: next to the place it is to have, under another name,
@@ -1483,6 +1502,31 @@ mod tests {
                 &[(640, 480, 30.0), (1280, 720, 30.0), (1920, 1080, 30.0)],
             ),
         ])
+    }
+
+    #[test]
+    fn what_is_lacking_is_said_with_what_the_page_is_to_be_told() {
+        let asked = |parts: &[(usize, usize)]| fountain::Asked {
+            parts: parts.to_vec(),
+        };
+        let told = "; the page shows what is lacking and nothing else, and more of the parts that lack more, \
+                    once it is told so: press p on it and type\n";
+        assert_eq!(
+            lacking(73, &asked(&[(3, 2), (4, 5), (17, 1), (19, 1)])),
+            format!("4 of the 73 parts of the file are not whole{told}4x2 5x5 18 20")
+        );
+        assert_eq!(
+            lacking(73, &asked(&[(71, 1)])),
+            format!("1 of the 73 parts of the file is not whole{told}72")
+        );
+        assert_eq!(
+            lacking(2, &asked(&[(0, 9), (1, 9)])),
+            format!("none of the 2 parts of the file is whole{told}1-2x9")
+        );
+        assert_eq!(
+            lacking(1, &asked(&[(0, 1)])),
+            format!("the one part of the file is not whole{told}1")
+        );
     }
 
     #[test]

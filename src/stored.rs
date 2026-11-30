@@ -989,6 +989,32 @@ impl Stored {
         held_of(&self.plan, &self.blocks)
     }
 
+    /// What is lacking of the file, for a page that is to show that and nothing else
+    /// ([`fountain::Asked::of`]): the groups of blocks ([`fountain::GROUP`]) with a block that still takes
+    /// packets, in their order, each with the most packets that one of its blocks lacks. A block that is
+    /// not whole lacks what it has fewer than symbols, and one more if its sums did not do. A block that
+    /// is whole lacks the sums that it still takes as tests, as long as a section it lies in has not its
+    /// checksum.
+    pub fn lacking(&self) -> Vec<(usize, usize)> {
+        let lack = |(index, progress): (usize, &Progress)| {
+            let (size, there) = (self.plan.block(index), progress.count + progress.sums.len());
+            if !progress.done {
+                size.saturating_sub(there).max(1)
+            } else if progress.searched.is_some() {
+                (size + SPARE).saturating_sub(there)
+            } else {
+                0
+            }
+        };
+        let lacks = self.blocks.iter().enumerate().map(lack).collect::<Vec<_>>();
+        lacks
+            .chunks(fountain::GROUP)
+            .map(|group| group.iter().copied().max().unwrap_or(0))
+            .enumerate()
+            .filter(|(_, most)| *most > 0)
+            .collect()
+    }
+
     /// How many bytes of the file that comes to.
     pub fn received(&self) -> u64 {
         if self.is_complete() {
@@ -1794,6 +1820,126 @@ mod tests {
         // there is none if the file was whole before the first stop
         let _ = fs::remove_file(&index);
         frame
+    }
+
+    #[test]
+    fn what_is_lacking_is_said_group_by_group() {
+        // 40 blocks of 512 symbols of 10 bytes, which the page shows in groups of 16, 16 and 8
+        let file = bytes(40 * 512 * 10, 21);
+        let (path, sums) = names();
+        let mut stored = Stored::create(&path, &sums, file.len() as u64, 9, 10).unwrap();
+        let encoder = Encoder::new(&file, 9, 10);
+        let take = |stored: &mut Stored, block: u32, sequences: std::ops::Range<u32>| {
+            for sequence in sequences {
+                stored
+                    .take(block, sequence, &encoder.packet(block, sequence))
+                    .unwrap();
+            }
+        };
+        // nothing has arrived: every block lacks all its packets
+        assert_eq!(stored.lacking(), [(0, 512), (1, 512), (2, 512)]);
+        // the first group whole, and nothing more is said of it
+        for block in 0..16 {
+            take(&mut stored, block, 0..512);
+        }
+        assert_eq!(stored.lacking(), [(1, 512), (2, 512)]);
+        // Of the second group, one block has 400 symbols and 50 sums, another 500 symbols, and the
+        // others are whole: the group lacks what the block lacks that lacks most.
+        for block in 16..32 {
+            match block {
+                16 => {
+                    take(&mut stored, block, 0..400);
+                    take(&mut stored, block, 600..650);
+                }
+                20 => take(&mut stored, block, 12..512),
+                _ => take(&mut stored, block, 0..512),
+            }
+        }
+        assert_eq!(stored.lacking(), [(1, 62), (2, 512)]);
+        take(&mut stored, 16, 650..700);
+        assert_eq!(stored.lacking(), [(1, 12), (2, 512)]);
+        // Two symbols of a block are missing, and of two sums each has both: the block has as many
+        // packets as symbols and is not whole, so it lacks one more.
+        take(&mut stored, 16, 400..512);
+        take(&mut stored, 20, 2..12);
+        assert_eq!(stored.lacking(), [(1, 2), (2, 512)]);
+        let both = (512u32..)
+            .filter(|sequence| fountain::terms(9, 20, *sequence, 512)[0] & 3 == 3)
+            .take(2)
+            .collect::<Vec<_>>();
+        for sequence in both {
+            take(&mut stored, 20, sequence..sequence + 1);
+        }
+        assert_eq!(stored.lacking(), [(1, 1), (2, 512)]);
+
+        // What that asks of the page: a share for the group that lacks a packet, nine for the one
+        // that lacks all. The page shows it, a camera misses three frames in ten, and the file is
+        // whole after little more than the frames that were lacking.
+        let asked = fountain::Asked::of(&stored.lacking()).unwrap();
+        assert_eq!(asked.to_string(), "2 3x9");
+        let mut schedule = Schedule::new(stored.plan().clone(), 10);
+        schedule.ask(Some(&asked), 1 << 24);
+        let round = schedule.asked().unwrap();
+        assert_eq!(round, 16 * 4 + 8 * 9 * 4);
+        let (mut frames, mut new) = (0u64, 0u64);
+        while !stored.is_complete() {
+            let (block, sequence) = schedule.turn(frames);
+            frames += 1;
+            if frames.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60 < 5 {
+                continue;
+            }
+            new += u64::from(
+                stored
+                    .take(block, sequence, &encoder.packet(block, sequence))
+                    .unwrap(),
+            );
+            assert!(frames < 60 * round, "the file never came together");
+        }
+        // 4097 packets were lacking, give or take the sums that follow from others. They come 36 to a
+        // block and round, of which 11 in 16 are seen: round 22 has the last of them.
+        assert!((4097..4097 + 40).contains(&new), "{new} packets were new");
+        assert_eq!(frames.div_ceil(round), 22, "{frames} frames in rounds of {round}");
+        assert_eq!(stored.lacking(), []);
+        assert!(fs::read(&path).unwrap() == file, "the file as it was shown");
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&sums).unwrap();
+    }
+
+    #[test]
+    fn block_that_is_whole_and_in_doubt_lacks_the_sums_that_tell() {
+        // one block of 300 symbols, of which one was misread: whole, and a section has not its checksum
+        let file = bytes(30_000, 10);
+        let (mut stored, encoder, path, sums) = checked(&file, 100, 4000);
+        assert_eq!(stored.lacking(), [(0, 300)]);
+        for sequence in 0..300 {
+            let packet = encoder.packet(0, sequence);
+            let packet = if sequence == 123 { misread(packet) } else { packet };
+            stored.take(0, sequence, &packet).unwrap();
+        }
+        assert!(!stored.is_complete());
+        // the sums that a block takes beyond its symbols, of which a handful find the packet
+        assert_eq!(stored.lacking(), [(0, SPARE)]);
+        stored.take(0, 300, &encoder.packet(0, 300)).unwrap();
+        assert!(stored.lacking() == [(0, SPARE - 1)] || stored.is_complete());
+        sums_until_whole(&mut stored, &encoder, 0, 301);
+        assert_eq!(stored.lacking(), []);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&sums).unwrap();
+
+        // Two blocks of 300 symbols with a section that lies in both: the first is whole and waits for
+        // the second, which lacks five packets. Nothing is lacking of the first.
+        let file = bytes(60_000, 11);
+        let (mut stored, encoder, path, sums) = checked(&file, 100, 4000);
+        for sequence in 0..300 {
+            stored.take(0, sequence, &encoder.packet(0, sequence)).unwrap();
+        }
+        for sequence in 5..300 {
+            stored.take(1, sequence, &encoder.packet(1, sequence)).unwrap();
+        }
+        assert_eq!(stored.sound(), Some((7, 15)));
+        assert_eq!(stored.lacking(), [(0, 5)]);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&sums).unwrap();
     }
 
     #[test]

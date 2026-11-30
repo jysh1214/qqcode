@@ -63,6 +63,10 @@ qqcode 'frame_%04d.png' > sample.bin                     # or pictures of it
   frames count as there whose bytes had all arrived, and the sums of the frames before are dropped: of a
   file that was a tenth there, some tenth less. So it is when the page changes while it is read. This is
   for a file that is put together on disk; one that is kept in memory begins anew.
+- A run that ends before such a file is whole says what is lacking, as something to tell the page:
+  `4x2 5x5 18 20-22`. Those are the parts of the file that are not whole, as the page counts them, and how
+  much of each: `p` on the page takes it, and the page shows that and nothing else from then on, see
+  [below](#the-web-page). Without it the page goes on with the whole file, most of which has arrived.
 - `--check sample.bin.checksums.txt` holds the file against the checksums that `qqcode-show` writes next to
   its page, megabyte by megabyte.
 - `--preview` shows what the camera sees, for pointing it, with the pixels that a tile gets and how fast
@@ -133,8 +137,29 @@ faster than that is caught while it changes. Where some frames are read and many
 too fast for the camera: `-` on the page slows it down and `+` finds how fast it can go, without the page
 being written again.
 
+**What a reader still lacks: `p`.** The page cannot know what the camera caught of it. Left alone it goes
+on in rounds: the first shows the file part by part, with the frames to spare that `--spare` says, and the
+rounds after it show a tenth as much of every part, whether that part has arrived or not. A page that was
+opened anew begins with its first round again. So when much of a file is there and the rest is slow to
+come, `qqcode` is stopped and says what is lacking, `p` on the page opens a line to type that into, and
+`enter` has the page show those parts alone:
+
+```
+6 of the 73 parts of the file are not whole; the page shows what is lacking and nothing else, and more of
+the parts that lack more, once it is told so: press p on it and type
+4x2 5x5 7-8x9 18 20
+```
+
+`7-8` are the parts 7 and 8, and `x9` gives each of them nine shares where a part without it has one: a
+part that lacks more is shown more, so that all are whole at about the same time. What the page shows of
+them are frames that it has not shown before, so every one that is read is of use until its part is whole,
+and the same `qqcode` command goes on with them. The parts take turns of some seconds each, in rounds that
+do not begin at the same place twice: a camera that rests at regular times, with `--rest-every`, does not
+miss the same parts in every round. An empty line after `p` is the whole file again, from its start, and
+`escape` leaves all as it was.
+
 Keys on the page: `enter` or `space` start and pause, `+` and `-` change the frames a second, `g` goes back
-to the start screen, `f` takes the whole screen, `h` hides the notes.
+to the start screen, `p` takes the parts to show, `f` takes the whole screen, `h` hides the notes.
 
 Next to the page `qqcode-show` writes the checksums of the file, `sample.bin.checksums.txt` for
 `assets/sample.bin`, for `qqcode --check`. That list has to be where the camera is before the file, and it is
@@ -158,5 +183,5 @@ What arrived of a file a second, by camera and by what was done to get it:
 cargo test
 ```
 
-It needs neither a camera nor a browser. One test runs the script of the page in `deno`, and passes without
+It needs neither a camera nor a browser. Some tests run the script of the page in `deno`, and pass without
 it.

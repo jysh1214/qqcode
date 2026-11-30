@@ -11,7 +11,7 @@ use opencv::prelude::*;
 use opencv::{imgcodecs, imgproc};
 
 use qqcode::checks::{Checks, Note};
-use qqcode::fountain::{Encoder, Schedule};
+use qqcode::fountain::{Asked, Encoder, Schedule};
 use qqcode::packet::{Frame, OVERHEAD, Origin};
 use qqcode::scan::Found;
 use qqcode::tiles::{self, Code, Grid};
@@ -354,6 +354,94 @@ fn file_on_disk_is_gone_on_with_by_the_next_run() -> Result<()> {
     assert_eq!(pipeline.take_resumed(), Some(5 * 5265));
     assert_eq!(pipeline.take_notes(), []);
     assert_eq!(fs::read(&part)?, file);
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn file_on_disk_says_what_it_lacks_and_a_page_that_is_told_shows_that_alone() -> Result<()> {
+    // 40 blocks of 512 packets of 24 bytes, which a page shows in three parts: 16, 16 and 8 blocks
+    let file = bytes(40 * 512 * 24, 47);
+    let origin = Origin::of(&file);
+    let encoder = Encoder::new(&file, origin.checksum, 24);
+    let mut schedule = Schedule::new(encoder.plan().clone(), 10);
+    assert_eq!((encoder.plan().blocks(), schedule.round()), (40, 40 * 564));
+    let packet = |schedule: &Schedule, frame: u64| {
+        let (block, sequence) = schedule.turn(frame);
+        found(Frame::Packet {
+            origin,
+            block,
+            sequence,
+            bytes: encoder.packet(block, sequence),
+        })
+    };
+    let dir = scratch("asked");
+    let (part, sums, index) = (
+        dir.join("read.part"),
+        dir.join("read.part.sums"),
+        dir.join("read.part.index"),
+    );
+    let run = || Pipeline::storing(&part, &sums).resuming(&index);
+    // The first round: the camera sees all of the first part, two frames in three of the second, and
+    // nothing of the third.
+    let mut pipeline = run();
+    assert_eq!(pipeline.asked(), None);
+    for frame in 0..schedule.round() {
+        let block = schedule.turn(frame).0;
+        if block < 16 || (block < 32 && frame % 3 != 0) {
+            pipeline.take(packet(&schedule, frame))?;
+        }
+    }
+    // Nothing is lacking of the first part. Each block of the second has 376 of its 564 frames, and
+    // lacks 136 packets; each of the third lacks its 512, which are nine shares of 57 to three of
+    // the second, or three to one.
+    let held = 16 * 512 + 16 * 376;
+    assert_eq!(pipeline.packets(), Some((held, 40 * 512)));
+    let (parts, asked) = pipeline.asked().expect("a file that is not whole");
+    assert_eq!((parts, asked.to_string().as_str()), (3, "2 3x3"));
+    assert_eq!(
+        asked,
+        Asked {
+            parts: vec![(1, 1), (2, 3)]
+        }
+    );
+    pipeline.save()?;
+    drop(pipeline);
+
+    // The page is told that, and shows sums of those two parts that it did not show before. The run
+    // that goes on with the file has a use for every frame of them until a block is whole.
+    schedule.ask(Some(&asked), 1 << 24);
+    let schedule_round = schedule.round();
+    let round = schedule.asked().expect("a page that was asked");
+    assert_eq!(round, 16 * 4 + 8 * 3 * 4);
+    let mut pipeline = run();
+    assert_eq!(pipeline.asked(), None);
+    let (mut frames, mut new) = (0, 0);
+    loop {
+        let outcome = pipeline.take(packet(&schedule, frames))?;
+        frames += 1;
+        if frames == 1 {
+            assert_eq!(pipeline.take_resumed(), Some(held as u64 * 24));
+            assert!(pipeline.asked().is_some());
+        }
+        match outcome {
+            Outcome::Packet { new: true } => new += 1,
+            Outcome::Packet { new: false } => {}
+            Outcome::Complete => break,
+            other => panic!("frame {frames}: {other:?}"),
+        }
+        assert!(frames < 100 * round, "the file never came together");
+    }
+    // 16 times 136 and 8 times 512 packets were lacking, and little more than that was shown: the first
+    // round would have shown three times as much before it came to the last of it
+    let lacking = 16 * 136 + 8 * 512;
+    assert!((lacking - 1..lacking + 60).contains(&new), "{new} for {lacking}");
+    assert!(
+        frames * 100 < lacking as u64 * 115 && frames * 3 < schedule_round,
+        "{frames} frames for {lacking} packets"
+    );
+    assert_eq!(pipeline.asked(), None);
+    assert!(fs::read(&part)? == file, "the file as it was shown");
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -769,8 +857,10 @@ fn program_reads_the_pictures_of_a_web_page() -> Result<()> {
     let said = String::from_utf8_lossy(&run.stderr);
     assert!(!run.status.success() && !output.exists(), "{said}");
     let end = format!(
-        "9 frames read, nothing written\nError: the file is not whole: 8 of the 10 packets it takes have arrived; \
-         they are kept in {}, and the same command goes on with them\n",
+        "9 frames read, nothing written\nthe one part of the file is not whole; the page shows what is lacking \
+         and nothing else, and more of the parts that lack more, once it is told so: press p on it and type\n1\n\
+         Error: the file is not whole: 8 of the 10 packets it takes have arrived; they are kept in {}, and the \
+         same command goes on with them\n",
         part.display()
     );
     assert!(said.ends_with(&end), "{said}");
@@ -1596,6 +1686,15 @@ fn program_goes_on_with_a_file_by_a_page_with_another_matrix() -> Result<()> {
     let said = String::from_utf8_lossy(&stopped.stderr);
     assert!(
         said.contains("3 of the 4 packets it takes have arrived; they are kept in"),
+        "{said}"
+    );
+    // and what the page is to be told, so that it shows what is lacking and nothing else
+    assert!(
+        said.contains(
+            "4 frames read, nothing written\nthe one part of the file is not whole; the page shows what is \
+             lacking and nothing else, and more of the parts that lack more, once it is told so: press p on it \
+             and type\n1\nError: the file is not whole"
+        ),
         "{said}"
     );
     // The page is written anew for a camera of another shape, 96 by 72 tiles, with smaller packets.

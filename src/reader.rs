@@ -12,7 +12,7 @@ use opencv::core::Mat;
 
 use crate::checks::{Checks, Note};
 use crate::crc;
-use crate::fountain::Decoder;
+use crate::fountain::{Asked, Decoder, GROUP};
 use crate::packet::{Frame, Origin};
 use crate::scan::{Found, Outline, Scanner};
 use crate::stored::{Recut, Stored};
@@ -455,6 +455,17 @@ impl Pipeline {
             Some(Transfer::Stored(stored)) => stored.sound(),
             _ => None,
         }
+    }
+
+    /// Of a file that is put together on disk and is not whole: how many parts the page shows it in,
+    /// and what to ask the page for, so that it shows the parts that lack something and nothing else
+    /// ([`Asked`]).
+    pub fn asked(&self) -> Option<(usize, Asked)> {
+        let Some(Transfer::Stored(stored)) = &self.transfer else {
+            return None;
+        };
+        let parts = stored.plan().blocks().div_ceil(GROUP);
+        Asked::of(&stored.lacking()).map(|asked| (parts, asked))
     }
 
     /// What holding the file against its checksums came to since this was last asked.
