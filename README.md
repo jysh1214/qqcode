@@ -175,7 +175,7 @@ What arrived of a file a second, by camera and by what was done to get it:
 
 | Camera | Heuristic | kB/s |
 | --- | --- | --- |
-| Logitech webcam (USB 046d:081b), 1280x960 | `--code ldpc --scale 10 --rate 15`, `--camera-rate 30` | over 100 |
+| Logitech webcam (USB 046d:081b), 1280x960 | `--code ldpc --scale 10 --rate 15`, `--camera-rate 30 --rest-every 10 --rest-for 1` | over 100 |
 
 ## Tests
 
