@@ -24,6 +24,15 @@ cargo build --release
 OpenCV is not taken from the system: the first build compiles the checkout in `third_party/opencv`, which
 takes a minute or two, see [third_party/README.md](third_party/README.md).
 
+To have the two programs on the `PATH`:
+
+```sh
+cargo install --path . --locked
+```
+
+That puts `qqcode` and `qqcode-show` into `~/.cargo/bin`, built from the versions that `Cargo.lock` names.
+They load OpenCV from `third_party/_install` in this checkout, so the checkout has to stay where it is.
+
 ### Environment variables
 
 Environment variables read by the OpenCV build:
